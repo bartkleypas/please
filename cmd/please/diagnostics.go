@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/bartkleypas/please/internal/engine"
 	"github.com/bartkleypas/please/internal/graph"
 	"github.com/bartkleypas/please/internal/storage"
+	"github.com/bartkleypas/please/internal/tools"
 )
 
 func setupDiagnosticsManager(vaultPath, configPath string) (*engine.Manager, *config.Config, error) {
@@ -432,4 +434,90 @@ func runContext(args []string) {
 		}
 		fmt.Println()
 	}
+}
+
+func runCapabilities(args []string) {
+	if code := renderCapabilities(args, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func renderCapabilities(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("help", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "Path to a custom configuration JSON file")
+	fs.StringVar(configPath, "c", "", "Path to a custom configuration JSON file (shorthand)")
+	policyFlag := fs.String("policy", "", "Sandbox policy override (strict, standard, permissive)")
+	categoryFlag := fs.String("category", "", "Filter tools by category (sensory, mutate, execute)")
+	jsonOutput := fs.Bool("json", false, "Emit machine-readable JSON capability map")
+
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		cfg = config.NewDefaultConfig()
+	}
+	if *configPath != "" {
+		fileCfg, err := config.LoadConfigFile(*configPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error loading config %q: %v\n", *configPath, err)
+			return 1
+		}
+		cfg = fileCfg
+	}
+
+	policy := cfg.GetSandboxPolicy()
+	if strings.TrimSpace(*policyFlag) != "" {
+		policy = *policyFlag
+	}
+
+	reg := tools.NewToolRegistry()
+	reg.RegisterDefaults(cfg.GetWorkspaceDir())
+	capMap := tools.BuildCapabilityMap(reg, policy, tools.DefaultAllowedCommands, *categoryFlag)
+
+	if *jsonOutput {
+		data, err := json.MarshalIndent(capMap, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "Error encoding capability map: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+
+	fmt.Fprintln(stdout, "🦉 Please — Compiled Capability Map")
+	fmt.Fprintf(stdout, "  Policy: %s (%s)\n", capMap.Policy, capMap.Summary)
+	if capMap.CategoryFilter != "" {
+		fmt.Fprintf(stdout, "  Filter: category=%s\n", capMap.CategoryFilter)
+	}
+	fmt.Fprintf(stdout, "\nModel Tools (%d permitted):\n", capMap.ToolCount)
+	for _, t := range capMap.Tools {
+		gate := ""
+		if t.Interactive {
+			gate = " [interactive]"
+		}
+		req := ""
+		if len(t.RequiredArgs) > 0 {
+			req = fmt.Sprintf(" (required: %s)", strings.Join(t.RequiredArgs, ", "))
+		}
+		fmt.Fprintf(stdout, "  %-22s %-8s %s%s%s\n", t.Name, string(t.Category), t.Description, req, gate)
+	}
+	if len(capMap.AllowedShellCommands) > 0 {
+		fmt.Fprintf(stdout, "\nAllowed Shell Commands (permissive execute_command):\n  %s\n", strings.Join(capMap.AllowedShellCommands, ", "))
+	}
+	fmt.Fprintf(stdout, "\nCLI Subcommands:\n")
+	fmt.Fprintf(stdout, "  please                    Start standalone interactive TUI\n")
+	fmt.Fprintf(stdout, "  please help [--json]      Show this compiled capability map\n")
+	fmt.Fprintf(stdout, "  please init               Scaffold workspace .please/ config & vault\n")
+	fmt.Fprintf(stdout, "  please serve              Start headless HTTP/TLS daemon\n")
+	fmt.Fprintf(stdout, "  please connect <url>      Connect TUI to remote daemon\n")
+	fmt.Fprintf(stdout, "  please acp                Start IDE Agent Client Protocol stdio server\n")
+	fmt.Fprintf(stdout, "  please inspect [node-id]  Inspect node lineage, receipts & shaper scores\n")
+	fmt.Fprintf(stdout, "  please context [node-id]  Inspect reconstructed LLM prompt messages\n")
+	fmt.Fprintf(stdout, "  please memory [cmd]       Manage persistent L3 cybernetic memories\n")
+	fmt.Fprintf(stdout, "  please vault [cmd]        Decrypt or clean vault observation blobs\n")
+	fmt.Fprintf(stdout, "\nHint: %s\n", capMap.NextHint)
+	return 0
 }

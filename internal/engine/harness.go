@@ -300,6 +300,9 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 
 	var asstNode *graph.Node
 	var segments []AssistantSegment
+	var stepPayloads []string
+	var lastMessages []domain.Message
+	var lastToolSpecs []domain.ToolSpec
 	invokedToolArgs := make(map[string]int)
 
 	// Multi-turn tool execution loop
@@ -378,6 +381,10 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 				toolSpecs = nil
 			}
 		}
+
+		stepPayloads = append(stepPayloads, CanonicalPromptPayload(messages))
+		lastMessages = messages
+		lastToolSpecs = toolSpecs
 
 		contentChan, thoughtChan, toolCallsChan, errChan := h.Provider.GenerateResponseStream(ctx, messages, toolSpecs)
 
@@ -514,6 +521,8 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 					asstNode.Metadata["segments"] = string(segJSON)
 				}
 			}
+			prov := BuildTurnProvenance(h.Config, h.Manager, stepPayloads, lastMessages, lastToolSpecs, time.Now())
+			StampNodeProvenance(asstNode, prov)
 			_ = h.Manager.Storage.SaveNode(asstNode)
 
 			if h.Manager != nil && h.Manager.Storage != nil {
@@ -554,9 +563,14 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 			var errStr string
 
 			if invokedToolArgs[callKey] >= 3 {
-				execErr = fmt.Errorf("loop circuit breaker triggered: tool %q invoked with identical arguments 3 times in this turn", call.Function.Name)
+				execErr = tools.NewRejectionError(
+					"LOOP_CIRCUIT_BREAKER",
+					fmt.Sprintf("loop circuit breaker triggered: tool %q invoked with identical arguments 3 times in this turn", call.Function.Name),
+					"You already have this output in your context from an earlier step. Proceed with a different tool/arguments or synthesize your final response.",
+					"help",
+				)
 				errStr = execErr.Error()
-				result = fmt.Sprintf("Error: %s. You already have this output in your context from an earlier step. Please proceed with your task or synthesize your final response.", execErr.Error())
+				result = tools.FormatForModel(execErr)
 			} else {
 				policy := ""
 				if h.Config != nil {
@@ -591,11 +605,17 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 							return asstNode, gateErr
 						}
 						if !allowed {
-							result = fmt.Sprintf("User denied execution of tool: %s", call.Function.Name)
+							deniedErr := tools.NewRejectionError(
+								"PERMISSION_DENIED",
+								fmt.Sprintf("User denied execution of tool: %s", call.Function.Name),
+								"The operator declined this interactive tool call. Ask how they would like to proceed or switch to read-only sensory tools.",
+								"help", "read_file", "grep_search",
+							)
+							result = tools.FormatForModel(deniedErr)
 							deniedObs := domain.ToolObservation{
 								ToolCallID: call.ID,
 								Result:     result,
-								Error:      result,
+								Error:      deniedErr.Error(),
 							}
 							_ = h.Manager.UpdateAssistantObservationRecord(asstNode.ID, deniedObs)
 							if latest, err := h.Manager.GetNode(asstNode.ID); err == nil && latest != nil {
@@ -616,7 +636,7 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 				result, execErr = h.Manager.ExecuteToolCallWithPolicy(toolCtx, policy, call)
 				if execErr != nil {
 					errStr = execErr.Error()
-					result = fmt.Sprintf("Error: %s", execErr.Error())
+					result = tools.FormatForModel(execErr)
 				}
 			}
 

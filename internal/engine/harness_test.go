@@ -584,8 +584,12 @@ func TestSessionHarness_RawCallTagBlockedByPolicy(t *testing.T) {
 		if gateCalled {
 			t.Errorf("PermissionGate should not be invoked for policy-prohibited tool")
 		}
-		if !strings.Contains(observedErr, `prohibited under "standard" sandbox policy`) {
-			t.Errorf("expected standard policy security error in observation, got: %q", observedErr)
+		var env tools.RejectionEnvelope
+		if uErr := json.Unmarshal([]byte(observedErr), &env); uErr != nil || env.OK {
+			t.Fatalf("expected structured RejectionEnvelope in observation, got: %q", observedErr)
+		}
+		if env.Error.Code != "POLICY_DENIED" || !strings.Contains(env.Error.Message, `prohibited under "standard" sandbox policy`) || env.Error.Hint == "" {
+			t.Errorf("expected standard policy RejectionEnvelope with hint, got: %+v", env)
 		}
 		if len(asstNode.Observations) == 0 || !strings.Contains(asstNode.Observations[0].Error, `prohibited under "standard"`) {
 			t.Errorf("expected recorded error on observation, got: %+v", asstNode.Observations)
@@ -631,8 +635,12 @@ func TestSessionHarness_RawCallTagBlockedByPolicy(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(ws, "evil.txt")); !os.IsNotExist(statErr) {
 			t.Errorf("evil.txt was created despite strict policy!")
 		}
-		if !strings.Contains(observedErr, `prohibited under "strict" sandbox policy`) {
-			t.Errorf("expected strict policy security error in observation, got: %q", observedErr)
+		var env tools.RejectionEnvelope
+		if uErr := json.Unmarshal([]byte(observedErr), &env); uErr != nil || env.OK {
+			t.Fatalf("expected structured RejectionEnvelope in observation, got: %q", observedErr)
+		}
+		if env.Error.Code != "POLICY_DENIED" || !strings.Contains(env.Error.Message, `prohibited under "strict" sandbox policy`) || env.Error.Hint == "" {
+			t.Errorf("expected strict policy RejectionEnvelope with hint, got: %+v", env)
 		}
 	})
 }

@@ -898,7 +898,7 @@ func TestSubagentOrchestrator_PolicyCeilingAndGateInheritance(t *testing.T) {
 					}, nil
 				default:
 					for _, m := range messages {
-						if m.Role == domain.RoleTool && strings.Contains(m.Content, "Error:") {
+						if m.Role == domain.RoleTool && (strings.Contains(m.Content, `"ok":false`) || strings.Contains(m.Content, "Error:")) {
 							childExecErr = m.Content
 						}
 					}
@@ -969,7 +969,7 @@ func TestSubagentOrchestrator_PolicyCeilingAndGateInheritance(t *testing.T) {
 					}, nil
 				}
 				for _, m := range messages {
-					if m.Role == domain.RoleTool && strings.Contains(m.Content, "Error:") {
+					if m.Role == domain.RoleTool && (strings.Contains(m.Content, `"ok":false`) || strings.Contains(m.Content, "Error:")) {
 						childWriteErr = m.Content
 					}
 				}

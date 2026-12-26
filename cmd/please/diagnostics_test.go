@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"github.com/bartkleypas/please/internal/engine"
 	"github.com/bartkleypas/please/internal/graph"
 	"github.com/bartkleypas/please/internal/storage"
+	"github.com/bartkleypas/please/internal/tools"
 )
 
 func TestResolveDiagnosticNode(t *testing.T) {
@@ -197,5 +200,36 @@ func TestSetupDiagnosticsManager_AppliesConfigAndShaper(t *testing.T) {
 			}
 			_ = tier.String()
 		}
+	}
+}
+
+func TestRenderCapabilities_JSONAndPolicy(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := renderCapabilities([]string{"--json", "--policy", "strict"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("renderCapabilities returned %d, stderr: %s", code, stderr.String())
+	}
+
+	var capMap tools.CapabilityMap
+	if err := json.Unmarshal(stdout.Bytes(), &capMap); err != nil {
+		t.Fatalf("invalid JSON from renderCapabilities: %v\nraw: %s", err, stdout.String())
+	}
+	if capMap.Policy != "strict" {
+		t.Errorf("expected policy 'strict', got %q", capMap.Policy)
+	}
+	if len(capMap.AllowedShellCommands) != 0 {
+		t.Errorf("expected no allowed_shell_commands in strict mode, got %v", capMap.AllowedShellCommands)
+	}
+	hasHelp := false
+	for _, tool := range capMap.Tools {
+		if tool.Category != domain.CategorySensory {
+			t.Errorf("non-sensory tool %q leaked into strict capability map", tool.Name)
+		}
+		if tool.Name == "help" {
+			hasHelp = true
+		}
+	}
+	if !hasHelp {
+		t.Errorf("expected 'help' tool in strict capability map")
 	}
 }
