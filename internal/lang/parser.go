@@ -140,7 +140,75 @@ func parseAtom(tok Token) (Value, error) {
 		return Int(n), nil
 	}
 
+	if isFloatLiteral(tok.Text) {
+		f, err := strconv.ParseFloat(tok.Text, 64)
+		if err != nil {
+			return nil, &ParseError{
+				Pos:     tok.Pos,
+				Message: fmt.Sprintf("invalid float literal %q: %v", tok.Text, err),
+			}
+		}
+		norm, err := NormalizeFloat(f)
+		if err != nil {
+			return nil, &ParseError{
+				Pos:     tok.Pos,
+				Message: fmt.Sprintf("invalid float literal %q: %v", tok.Text, err),
+			}
+		}
+		return norm, nil
+	}
+
 	return Symbol(tok.Text), nil
+}
+
+func isFloatLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i >= len(s) {
+			return false
+		}
+	}
+	intDigits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		intDigits++
+		i++
+	}
+	if intDigits == 0 {
+		return false
+	}
+	hasDotOrExp := false
+	if i < len(s) && s[i] == '.' {
+		hasDotOrExp = true
+		i++
+		fracDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			fracDigits++
+			i++
+		}
+		if fracDigits == 0 {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		hasDotOrExp = true
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			expDigits++
+			i++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return hasDotOrExp && i == len(s)
 }
 
 func isIntLiteral(s string) bool {

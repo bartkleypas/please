@@ -1,10 +1,13 @@
 package lang
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -494,5 +497,192 @@ func TestHashCanonicalContentAddressing(t *testing.T) {
 	}
 	if h1 == h3 {
 		t.Errorf("distinct ASTs collided on hash %s", h1)
+	}
+}
+
+func TestEvalBudget_StepFuelAndDepthAndCancel(t *testing.T) {
+	t.Run("step_budget_stops_infinite_recursion", func(t *testing.T) {
+		env := DefaultEnv()
+		_, err := EvalStringContext(
+			context.Background(),
+			`(define (loop n) (loop (+ n 1))) (loop 0)`,
+			env,
+			EvalBudget{MaxSteps: 200, MaxDepth: 500},
+		)
+		if err == nil || !strings.Contains(err.Error(), "step budget exceeded") {
+			t.Fatalf("expected step budget exceeded error, got: %v", err)
+		}
+	})
+
+	t.Run("depth_budget_stops_stack_overflow", func(t *testing.T) {
+		env := DefaultEnv()
+		_, err := EvalStringContext(
+			context.Background(),
+			`(define (dive n) (if (= n 0) 0 (+ 1 (dive (- n 1))))) (dive 100)`,
+			env,
+			EvalBudget{MaxSteps: 50000, MaxDepth: 16},
+		)
+		if err == nil || !strings.Contains(err.Error(), "maximum call depth exceeded") {
+			t.Fatalf("expected maximum call depth exceeded error, got: %v", err)
+		}
+	})
+
+	t.Run("context_cancellation_aborts_eval", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		env := DefaultEnv()
+		_, err := EvalStringContext(ctx, `(+ 1 2)`, env, EvalBudget{})
+		if err == nil || !strings.Contains(err.Error(), "evaluation cancelled") {
+			t.Fatalf("expected evaluation cancelled error, got: %v", err)
+		}
+	})
+}
+
+func TestEnv_SealAndConcurrentFork(t *testing.T) {
+	root := DefaultEnv()
+	root.Define("base-offset", Int(100))
+	root.Seal()
+
+	if !root.IsSealed() {
+		t.Fatalf("expected root env to report IsSealed() == true")
+	}
+
+	// Direct define in sealed root must fail cleanly with EvalError
+	if _, err := EvalString(`(define x 1)`, root); err == nil || !strings.Contains(err.Error(), "sealed environment") {
+		t.Fatalf("expected sealed environment error on direct define, got: %v", err)
+	}
+
+	// Concurrent goroutines forking from sealed root must isolate definitions with zero races
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			child := root.Fork()
+			src := fmt.Sprintf(`
+				(define local %d)
+				(define (calc x) (+ x base-offset local))
+				(calc 5)
+			`, id)
+			got, err := EvalString(src, child)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d eval error: %w", id, err)
+				return
+			}
+			want := Int(5 + 100 + id)
+			if !Equal(got, want) {
+				errCh <- fmt.Errorf("worker %d got %s, want %s", id, Format(got), Format(want))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	// Root must not have been mutated by any child fork
+	if _, exists := root.Get("local"); exists {
+		t.Errorf("child binding 'local' leaked into sealed root env")
+	}
+}
+
+func TestFloatAtomAndArithmetic(t *testing.T) {
+	// 1. Canonical Format & Hash round-trip, including -0.0 -> 0.0 and 1.0 staying Float
+	roundTrips := []struct {
+		src      string
+		wantFmt  string
+		wantType string
+	}{
+		{"0.8", "0.8", "Float"},
+		{"-1.25", "-1.25", "Float"},
+		{"1.0", "1.0", "Float"},
+		{"1.000", "1.0", "Float"},
+		{"-0.0", "0.0", "Float"},
+		{"1e-5", "1e-05", "Float"},
+		{"v1.0", "v1.0", "Symbol"},
+		{"foo.bar", "foo.bar", "Symbol"},
+	}
+
+	for _, tt := range roundTrips {
+		val, err := ParseOne(tt.src)
+		if err != nil {
+			t.Fatalf("ParseOne(%q) error: %v", tt.src, err)
+		}
+		gotFmt := Format(val)
+		if gotFmt != tt.wantFmt {
+			t.Errorf("Format(ParseOne(%q)) = %q, want %q", tt.src, gotFmt, tt.wantFmt)
+		}
+		reparsed, err := ParseOne(gotFmt)
+		if err != nil {
+			t.Fatalf("round-trip ParseOne(%q) error: %v", gotFmt, err)
+		}
+		if !Equal(val, reparsed) || Hash(val) != Hash(reparsed) {
+			t.Errorf("round-trip mismatch for %q: %T(%v) vs %T(%v)", tt.src, val, val, reparsed, reparsed)
+		}
+		switch tt.wantType {
+		case "Float":
+			if _, ok := reparsed.(Float); !ok {
+				t.Errorf("expected Float after round-trip for %q, got %T", tt.src, reparsed)
+			}
+		case "Symbol":
+			if _, ok := reparsed.(Symbol); !ok {
+				t.Errorf("expected Symbol for %q, got %T", tt.src, reparsed)
+			}
+		}
+	}
+
+	// Distinct AST identity: Int(1) vs Float(1.0) must hash differently
+	if Hash(Int(1)) == Hash(Float(1.0)) {
+		t.Errorf("Int(1) and Float(1.0) must produce distinct canonical hashes")
+	}
+
+	// 2. Predicates, strict eq?, numeric promotion, and division semantics
+	env := DefaultEnv()
+	cases := []struct {
+		src  string
+		want Value
+	}{
+		{`(number? 42)`, Bool(true)},
+		{`(number? 0.8)`, Bool(true)},
+		{`(number? "0.8")`, Bool(false)},
+		{`(int? 42)`, Bool(true)},
+		{`(int? 1.0)`, Bool(false)},
+		{`(float? 1.0)`, Bool(true)},
+		{`(float? 42)`, Bool(false)},
+		{`(eq? 1 1.0)`, Bool(false)},
+		{`(= 1 1.0)`, Bool(true)},
+		{`(< 0.5 1 1.5)`, Bool(true)},
+		{`(>= 0.60 0.6)`, Bool(true)},
+		{`(/ 5 2)`, Int(2)},
+		{`(/ 5.0 2)`, Float(2.5)},
+		{`(/ 5 2.0)`, Float(2.5)},
+		{`(+ 1 0.5)`, Float(1.5)},
+		{`(* 0.8 10)`, Float(8.0)},
+		{`(- 0.0)`, Float(0.0)},
+	}
+
+	for _, tc := range cases {
+		got := evalMust(t, env, tc.src)
+		if !Equal(got, tc.want) {
+			t.Errorf("Eval(%q) = %T(%s), want %T(%s)", tc.src, got, Format(got), tc.want, Format(tc.want))
+		}
+	}
+
+	// -0.0 arithmetic result must format as "0.0" (never "-0.0")
+	if negZero := evalMust(t, env, `(- 0.0)`); Format(negZero) != "0.0" {
+		t.Errorf("Format((- 0.0)) = %q, want \"0.0\"", Format(negZero))
+	}
+
+	// 3. Reject division by 0.0 and overflow to +Inf
+	if _, err := EvalString(`(/ 1.0 0.0)`, env); err == nil || !strings.Contains(err.Error(), "division by zero") {
+		t.Errorf("expected division by zero for (/ 1.0 0.0), got: %v", err)
+	}
+	if _, err := EvalString(`(* 1e308 10.0)`, env); err == nil || !strings.Contains(err.Error(), "non-finite float") {
+		t.Errorf("expected non-finite float error on overflow, got: %v", err)
 	}
 }

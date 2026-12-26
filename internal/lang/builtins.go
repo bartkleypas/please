@@ -25,24 +25,26 @@ var defaultBuiltins = []builtinEntry{
 	{name: "null?", fn: builtinNullP},
 	{name: "string?", fn: builtinStringP},
 	{name: "number?", fn: builtinNumberP},
+	{name: "int?", fn: builtinIntP},
+	{name: "float?", fn: builtinFloatP},
 	{name: "non-empty?", fn: builtinNonEmptyP},
 
 	// Strings & higher-order dispatch.
 	{name: "string-append", fn: builtinStringAppend},
 	{name: "apply", fn: builtinApply},
 
-	// Integer arithmetic.
+	// Numeric arithmetic (exact Int when all args are Int; Float promotion when any arg is Float).
 	{name: "+", fn: builtinAdd},
 	{name: "-", fn: builtinSub},
 	{name: "*", fn: builtinMul},
 	{name: "/", fn: builtinDiv},
 
-	// Integer comparisons.
-	{name: "=", fn: makeIntCompare("=", func(a, b int64) bool { return a == b })},
-	{name: "<", fn: makeIntCompare("<", func(a, b int64) bool { return a < b })},
-	{name: "<=", fn: makeIntCompare("<=", func(a, b int64) bool { return a <= b })},
-	{name: ">", fn: makeIntCompare(">", func(a, b int64) bool { return a > b })},
-	{name: ">=", fn: makeIntCompare(">=", func(a, b int64) bool { return a >= b })},
+	// Numeric comparisons.
+	{name: "=", fn: makeNumCompare("=", func(a, b int64) bool { return a == b }, func(a, b float64) bool { return a == b })},
+	{name: "<", fn: makeNumCompare("<", func(a, b int64) bool { return a < b }, func(a, b float64) bool { return a < b })},
+	{name: "<=", fn: makeNumCompare("<=", func(a, b int64) bool { return a <= b }, func(a, b float64) bool { return a <= b })},
+	{name: ">", fn: makeNumCompare(">", func(a, b int64) bool { return a > b }, func(a, b float64) bool { return a > b })},
+	{name: ">=", fn: makeNumCompare(">=", func(a, b int64) bool { return a >= b }, func(a, b float64) bool { return a >= b })},
 
 	// List extrema helpers (used by window-bounds).
 	{name: "min-val", fn: makeListExtremum("min-val", func(cur, candidate int64) bool { return candidate < cur })},
@@ -197,7 +199,27 @@ func builtinNumberP(args []Value) (Value, error) {
 	if err := requireArity("number?", args, 1); err != nil {
 		return nil, err
 	}
+	switch args[0].(type) {
+	case Int, Float:
+		return Bool(true), nil
+	default:
+		return Bool(false), nil
+	}
+}
+
+func builtinIntP(args []Value) (Value, error) {
+	if err := requireArity("int?", args, 1); err != nil {
+		return nil, err
+	}
 	_, ok := args[0].(Int)
+	return Bool(ok), nil
+}
+
+func builtinFloatP(args []Value) (Value, error) {
+	if err := requireArity("float?", args, 1); err != nil {
+		return nil, err
+	}
+	_, ok := args[0].(Float)
 	return Bool(ok), nil
 }
 
@@ -217,77 +239,149 @@ func builtinNonEmptyP(args []Value) (Value, error) {
 	}
 }
 
+func extractNumbers(op string, args []Value) ([]int64, []float64, bool, error) {
+	hasFloat := false
+	for _, arg := range args {
+		switch arg.(type) {
+		case Int:
+		case Float:
+			hasFloat = true
+		default:
+			return nil, nil, false, evalErrorf("%s expects numeric arguments, got %s", op, Format(arg))
+		}
+	}
+	if !hasFloat {
+		ints := make([]int64, len(args))
+		for i, arg := range args {
+			ints[i] = int64(arg.(Int))
+		}
+		return ints, nil, false, nil
+	}
+	floats := make([]float64, len(args))
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case Int:
+			floats[i] = float64(v)
+		case Float:
+			floats[i] = float64(v)
+		}
+	}
+	return nil, floats, true, nil
+}
+
 func builtinAdd(args []Value) (Value, error) {
-	nums, err := requireInts("+", args)
+	ints, floats, hasFloat, err := extractNumbers("+", args)
 	if err != nil {
 		return nil, err
 	}
-	var sum int64
-	for _, n := range nums {
-		sum += n
+	if !hasFloat {
+		var sum int64
+		for _, n := range ints {
+			sum += n
+		}
+		return Int(sum), nil
 	}
-	return Int(sum), nil
+	var sum float64
+	for _, f := range floats {
+		sum += f
+	}
+	return NormalizeFloat(sum)
 }
 
 func builtinSub(args []Value) (Value, error) {
 	if err := requireMinArity("-", args, 1); err != nil {
 		return nil, err
 	}
-	nums, err := requireInts("-", args)
+	ints, floats, hasFloat, err := extractNumbers("-", args)
 	if err != nil {
 		return nil, err
 	}
-	if len(nums) == 1 {
-		return Int(-nums[0]), nil
+	if !hasFloat {
+		if len(ints) == 1 {
+			return Int(-ints[0]), nil
+		}
+		acc := ints[0]
+		for _, n := range ints[1:] {
+			acc -= n
+		}
+		return Int(acc), nil
 	}
-	acc := nums[0]
-	for _, n := range nums[1:] {
-		acc -= n
+	if len(floats) == 1 {
+		return NormalizeFloat(-floats[0])
 	}
-	return Int(acc), nil
+	acc := floats[0]
+	for _, f := range floats[1:] {
+		acc -= f
+	}
+	return NormalizeFloat(acc)
 }
 
 func builtinMul(args []Value) (Value, error) {
-	nums, err := requireInts("*", args)
+	ints, floats, hasFloat, err := extractNumbers("*", args)
 	if err != nil {
 		return nil, err
 	}
-	var prod int64 = 1
-	for _, n := range nums {
-		prod *= n
+	if !hasFloat {
+		var prod int64 = 1
+		for _, n := range ints {
+			prod *= n
+		}
+		return Int(prod), nil
 	}
-	return Int(prod), nil
+	prod := 1.0
+	for _, f := range floats {
+		prod *= f
+	}
+	return NormalizeFloat(prod)
 }
 
 func builtinDiv(args []Value) (Value, error) {
 	if err := requireMinArity("/", args, 2); err != nil {
 		return nil, err
 	}
-	nums, err := requireInts("/", args)
+	ints, floats, hasFloat, err := extractNumbers("/", args)
 	if err != nil {
 		return nil, err
 	}
-	acc := nums[0]
-	for _, n := range nums[1:] {
-		if n == 0 {
+	if !hasFloat {
+		acc := ints[0]
+		for _, n := range ints[1:] {
+			if n == 0 {
+				return nil, evalErrorf("division by zero")
+			}
+			acc /= n
+		}
+		return Int(acc), nil
+	}
+	acc := floats[0]
+	for _, f := range floats[1:] {
+		if f == 0 {
 			return nil, evalErrorf("division by zero")
 		}
-		acc /= n
+		acc /= f
 	}
-	return Int(acc), nil
+	return NormalizeFloat(acc)
 }
 
-func makeIntCompare(name string, cmp func(a, b int64) bool) func([]Value) (Value, error) {
+func makeNumCompare(name string, cmpInt func(a, b int64) bool, cmpFloat func(a, b float64) bool) func([]Value) (Value, error) {
 	return func(args []Value) (Value, error) {
 		if err := requireMinArity(name, args, 2); err != nil {
 			return nil, err
 		}
-		nums, err := requireInts(name, args)
+		ints, floats, hasFloat, err := extractNumbers(name, args)
 		if err != nil {
 			return nil, err
 		}
-		for i := 0; i < len(nums)-1; i++ {
-			if !cmp(nums[i], nums[i+1]) {
+		if !hasFloat {
+			for i := 0; i < len(ints)-1; i++ {
+				if !cmpInt(ints[i], ints[i+1]) {
+					return Bool(false), nil
+				}
+			}
+			return Bool(true), nil
+		}
+		for i := 0; i < len(floats)-1; i++ {
+			if !cmpFloat(floats[i], floats[i+1]) {
 				return Bool(false), nil
 			}
 		}

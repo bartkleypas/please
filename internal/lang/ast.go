@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -25,6 +26,36 @@ func (v Int) String() string {
 }
 
 func (Int) isValue() {}
+
+// Float represents a finite IEEE-754 64-bit floating-point atom.
+// Canonical formatting normalizes -0.0 to 0.0 and always includes a decimal point
+// or exponent so ParseOne(Format(Float)) strictly round-trips back to Float.
+type Float float64
+
+// NormalizeFloat validates that f is finite (rejecting NaN and ±Inf) and normalizes -0.0 to 0.0.
+func NormalizeFloat(f float64) (Float, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, evalErrorf("non-finite float (NaN or Inf) is not permitted")
+	}
+	if f == 0 {
+		f = 0
+	}
+	return Float(f), nil
+}
+
+func (v Float) String() string {
+	f := float64(v)
+	if f == 0 {
+		f = 0
+	}
+	s := strconv.FormatFloat(f, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return s
+}
+
+func (Float) isValue() {}
 
 // String represents a UTF-8 string atom.
 type String string
@@ -150,6 +181,9 @@ func Equal(a, b Value) bool {
 	case Int:
 		bv, ok := b.(Int)
 		return ok && av == bv
+	case Float:
+		bv, ok := b.(Float)
+		return ok && float64(av) == float64(bv)
 	case String:
 		bv, ok := b.(String)
 		return ok && av == bv

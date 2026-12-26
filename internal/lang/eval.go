@@ -1,10 +1,77 @@
 package lang
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 )
+
+const (
+	// DefaultMaxSteps is the default evaluation step fuel budget when EvalBudget.MaxSteps <= 0.
+	DefaultMaxSteps = 100000
+	// DefaultMaxDepth is the default maximum nested call depth when EvalBudget.MaxDepth <= 0.
+	DefaultMaxDepth = 256
+)
+
+// EvalBudget bounds evaluation fuel (steps) and nested call depth to prevent runaway
+// loops or stack overflows in agent-authored or policy expressions.
+type EvalBudget struct {
+	MaxSteps int // <= 0 defaults to DefaultMaxSteps
+	MaxDepth int // <= 0 defaults to DefaultMaxDepth
+}
+
+type evalState struct {
+	ctx      context.Context
+	steps    int
+	maxSteps int
+	depth    int
+	maxDepth int
+}
+
+func newEvalState(ctx context.Context, budget EvalBudget) *evalState {
+	maxSteps := budget.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = DefaultMaxSteps
+	}
+	maxDepth := budget.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxDepth
+	}
+	return &evalState{
+		ctx:      ctx,
+		maxSteps: maxSteps,
+		maxDepth: maxDepth,
+	}
+}
+
+func (s *evalState) step() error {
+	s.steps++
+	if s.ctx != nil && (s.steps == 1 || s.steps%64 == 0) {
+		if err := s.ctx.Err(); err != nil {
+			return evalErrorf("evaluation cancelled: %v", err)
+		}
+	}
+	if s.steps > s.maxSteps {
+		return evalErrorf("evaluation step budget exceeded (%d steps)", s.maxSteps)
+	}
+	return nil
+}
+
+func (s *evalState) enter() error {
+	s.depth++
+	if s.depth > s.maxDepth {
+		s.depth--
+		return evalErrorf("maximum call depth exceeded (%d)", s.maxDepth)
+	}
+	return nil
+}
+
+func (s *evalState) leave() {
+	if s.depth > 0 {
+		s.depth--
+	}
+}
 
 // EvalError represents a runtime evaluation error (undefined symbol, arity,
 // type mismatch, division by zero, etc.) with optional lexical call-frame attribution.
@@ -55,17 +122,30 @@ func isTruthy(v Value) bool {
 	}
 }
 
-// Eval evaluates a single S-expression value in the given lexical environment.
+// Eval evaluates a single S-expression value in the given lexical environment
+// using DefaultMaxSteps and DefaultMaxDepth.
 func Eval(expr Value, env *Env) (Value, error) {
+	return EvalContext(context.Background(), expr, env, EvalBudget{})
+}
+
+// EvalContext evaluates a single S-expression value bounded by ctx and budget.
+func EvalContext(ctx context.Context, expr Value, env *Env, budget EvalBudget) (Value, error) {
+	return evalWithState(expr, env, newEvalState(ctx, budget))
+}
+
+func evalWithState(expr Value, env *Env, state *evalState) (Value, error) {
 	if env == nil {
 		return nil, evalErrorf("cannot evaluate in nil environment")
 	}
 	if expr == nil {
 		return nil, evalErrorf("cannot evaluate nil expression")
 	}
+	if err := state.step(); err != nil {
+		return nil, err
+	}
 
 	switch v := expr.(type) {
-	case Int, String, Bool, Nil, *Closure, *Builtin:
+	case Int, Float, String, Bool, Nil, *Closure, *Builtin:
 		return expr, nil
 
 	case Symbol:
@@ -85,21 +165,21 @@ func Eval(expr Value, env *Env) (Value, error) {
 			case "quote":
 				return evalQuote(v.Items[1:])
 			case "if":
-				return evalIf(v.Items[1:], env)
+				return evalIf(v.Items[1:], env, state)
 			case "define":
-				return evalDefine(v.Items[1:], env)
+				return evalDefine(v.Items[1:], env, state)
 			case "lambda":
 				return evalLambda(v.Items[1:], env)
 			case "let":
-				return evalLet(v.Items[1:], env)
+				return evalLet(v.Items[1:], env, state)
 			case "and":
-				return evalAnd(v.Items[1:], env)
+				return evalAnd(v.Items[1:], env, state)
 			case "or":
-				return evalOr(v.Items[1:], env)
+				return evalOr(v.Items[1:], env, state)
 			}
 		}
 
-		return evalCall(v.Items[0], v.Items[1:], env)
+		return evalCall(v.Items[0], v.Items[1:], env, state)
 
 	default:
 		return nil, evalErrorf("unsupported expression type %T", expr)
@@ -109,13 +189,22 @@ func Eval(expr Value, env *Env) (Value, error) {
 // EvalAll evaluates each expression sequentially in env and returns the final result
 // (or nil if exprs is empty).
 func EvalAll(exprs []Value, env *Env) (Value, error) {
+	return EvalAllContext(context.Background(), exprs, env, EvalBudget{})
+}
+
+// EvalAllContext evaluates each expression sequentially in env bounded by ctx and budget.
+func EvalAllContext(ctx context.Context, exprs []Value, env *Env, budget EvalBudget) (Value, error) {
+	return evalAllWithState(exprs, env, newEvalState(ctx, budget))
+}
+
+func evalAllWithState(exprs []Value, env *Env, state *evalState) (Value, error) {
 	if env == nil {
 		return nil, evalErrorf("cannot evaluate in nil environment")
 	}
 	var result Value = Nil{}
 	for _, expr := range exprs {
 		var err error
-		result, err = Eval(expr, env)
+		result, err = evalWithState(expr, env, state)
 		if err != nil {
 			return nil, err
 		}
@@ -125,11 +214,16 @@ func EvalAll(exprs []Value, env *Env) (Value, error) {
 
 // EvalString parses src and evaluates all top-level expressions in env.
 func EvalString(src string, env *Env) (Value, error) {
+	return EvalStringContext(context.Background(), src, env, EvalBudget{})
+}
+
+// EvalStringContext parses src and evaluates all top-level expressions in env bounded by ctx and budget.
+func EvalStringContext(ctx context.Context, src string, env *Env, budget EvalBudget) (Value, error) {
 	exprs, err := Parse(src)
 	if err != nil {
 		return nil, err
 	}
-	return EvalAll(exprs, env)
+	return EvalAllContext(ctx, exprs, env, budget)
 }
 
 func evalQuote(args []Value) (Value, error) {
@@ -139,27 +233,27 @@ func evalQuote(args []Value) (Value, error) {
 	return args[0], nil
 }
 
-func evalIf(args []Value, env *Env) (Value, error) {
+func evalIf(args []Value, env *Env, state *evalState) (Value, error) {
 	if len(args) < 2 || len(args) > 3 {
 		return nil, evalErrorf("if expects 2 or 3 arguments, got %d", len(args))
 	}
-	cond, err := Eval(args[0], env)
+	cond, err := evalWithState(args[0], env, state)
 	if err != nil {
 		return nil, err
 	}
 	if isTruthy(cond) {
-		return Eval(args[1], env)
+		return evalWithState(args[1], env, state)
 	}
 	if len(args) == 3 {
-		return Eval(args[2], env)
+		return evalWithState(args[2], env, state)
 	}
 	return Nil{}, nil
 }
 
-func evalAnd(args []Value, env *Env) (Value, error) {
+func evalAnd(args []Value, env *Env, state *evalState) (Value, error) {
 	var result Value = Bool(true)
 	for _, arg := range args {
-		val, err := Eval(arg, env)
+		val, err := evalWithState(arg, env, state)
 		if err != nil {
 			return nil, err
 		}
@@ -171,10 +265,10 @@ func evalAnd(args []Value, env *Env) (Value, error) {
 	return result, nil
 }
 
-func evalOr(args []Value, env *Env) (Value, error) {
+func evalOr(args []Value, env *Env, state *evalState) (Value, error) {
 	var result Value = Bool(false)
 	for _, arg := range args {
-		val, err := Eval(arg, env)
+		val, err := evalWithState(arg, env, state)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +280,7 @@ func evalOr(args []Value, env *Env) (Value, error) {
 	return result, nil
 }
 
-func evalDefine(args []Value, env *Env) (Value, error) {
+func evalDefine(args []Value, env *Env, state *evalState) (Value, error) {
 	if len(args) < 2 {
 		return nil, evalErrorf("define requires at least 2 arguments, got %d", len(args))
 	}
@@ -196,11 +290,13 @@ func evalDefine(args []Value, env *Env) (Value, error) {
 		if len(args) != 2 {
 			return nil, evalErrorf("define %s expects 1 value expression, got %d", target, len(args)-1)
 		}
-		val, err := Eval(args[1], env)
+		val, err := evalWithState(args[1], env, state)
 		if err != nil {
 			return nil, err
 		}
-		env.Define(string(target), val)
+		if err := env.TryDefine(string(target), val); err != nil {
+			return nil, err
+		}
 		return val, nil
 
 	case List:
@@ -221,7 +317,9 @@ func evalDefine(args []Value, env *Env) (Value, error) {
 			Body:   args[1:],
 			Env:    env,
 		}
-		env.Define(string(fnName), closure)
+		if err := env.TryDefine(string(fnName), closure); err != nil {
+			return nil, err
+		}
 		return closure, nil
 
 	default:
@@ -248,7 +346,7 @@ func evalLambda(args []Value, env *Env) (Value, error) {
 	}, nil
 }
 
-func evalLet(args []Value, env *Env) (Value, error) {
+func evalLet(args []Value, env *Env, state *evalState) (Value, error) {
 	if len(args) < 2 {
 		return nil, evalErrorf("let requires binding list and at least 1 body expression")
 	}
@@ -285,7 +383,7 @@ func evalLet(args []Value, env *Env) (Value, error) {
 	// Evaluate all initializer expressions in the outer environment first (parallel let).
 	evaluated := make([]Value, len(parsed))
 	for i, b := range parsed {
-		val, err := Eval(b.expr, env)
+		val, err := evalWithState(b.expr, env, state)
 		if err != nil {
 			return nil, err
 		}
@@ -296,29 +394,38 @@ func evalLet(args []Value, env *Env) (Value, error) {
 	for i, b := range parsed {
 		child.Define(b.name, evaluated[i])
 	}
-	return EvalAll(args[1:], child)
+	return evalAllWithState(args[1:], child, state)
 }
 
-func evalCall(opExpr Value, argExprs []Value, env *Env) (Value, error) {
-	fnVal, err := Eval(opExpr, env)
+func evalCall(opExpr Value, argExprs []Value, env *Env, state *evalState) (Value, error) {
+	fnVal, err := evalWithState(opExpr, env, state)
 	if err != nil {
 		return nil, err
 	}
 
 	evalArgs := make([]Value, len(argExprs))
 	for i, argExpr := range argExprs {
-		val, err := Eval(argExpr, env)
+		val, err := evalWithState(argExpr, env, state)
 		if err != nil {
 			return nil, err
 		}
 		evalArgs[i] = val
 	}
 
-	return Apply(fnVal, evalArgs)
+	return applyWithState(fnVal, evalArgs, state)
 }
 
 // Apply invokes a *Builtin or *Closure with already-evaluated arguments.
 func Apply(fnVal Value, evalArgs []Value) (Value, error) {
+	return applyWithState(fnVal, evalArgs, newEvalState(context.Background(), EvalBudget{}))
+}
+
+func applyWithState(fnVal Value, evalArgs []Value, state *evalState) (Value, error) {
+	if err := state.enter(); err != nil {
+		return nil, err
+	}
+	defer state.leave()
+
 	switch fn := fnVal.(type) {
 	case *Builtin:
 		val, err := fn.Fn(evalArgs)
@@ -334,7 +441,7 @@ func Apply(fnVal Value, evalArgs []Value) (Value, error) {
 		for i, param := range fn.Params {
 			callEnv.Define(param, evalArgs[i])
 		}
-		val, err := EvalAll(fn.Body, callEnv)
+		val, err := evalAllWithState(fn.Body, callEnv, state)
 		return val, appendEvalFrame(err, closureFrameName(fn))
 
 	default:
