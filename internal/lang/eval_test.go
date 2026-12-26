@@ -1,0 +1,394 @@
+package lang
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func evalMust(t *testing.T, env *Env, src string) Value {
+	t.Helper()
+	val, err := EvalString(src, env)
+	if err != nil {
+		t.Fatalf("EvalString(%q) unexpected error: %v", src, err)
+	}
+	return val
+}
+
+func TestEvalSelfEvaluatingAndQuote(t *testing.T) {
+	env := DefaultEnv()
+
+	tests := []struct {
+		src  string
+		want Value
+	}{
+		{src: "42", want: Int(42)},
+		{src: "-7", want: Int(-7)},
+		{src: `"hello"`, want: String("hello")},
+		{src: "true", want: Bool(true)},
+		{src: "false", want: Bool(false)},
+		{src: "nil", want: Nil{}},
+		{src: "'x", want: Symbol("x")},
+		{src: "'()", want: List{}},
+		{src: "'(1 2 3)", want: List{Items: []Value{Int(1), Int(2), Int(3)}}},
+		{src: "(quote (+ 1 2))", want: List{Items: []Value{Symbol("+"), Int(1), Int(2)}}},
+	}
+
+	for _, tc := range tests {
+		got := evalMust(t, env, tc.src)
+		if !Equal(got, tc.want) {
+			t.Errorf("EvalString(%q) = %s, want %s", tc.src, Format(got), Format(tc.want))
+		}
+	}
+}
+
+func TestEvalIfAndTruthiness(t *testing.T) {
+	env := DefaultEnv()
+
+	tests := []struct {
+		src  string
+		want Value
+	}{
+		{src: `(if true 1 2)`, want: Int(1)},
+		{src: `(if false 1 2)`, want: Int(2)},
+		{src: `(if nil 1 2)`, want: Int(2)},
+		// Clojure-style truthiness: 0, "", and () are truthy.
+		{src: `(if 0 "yes" "no")`, want: String("yes")},
+		{src: `(if "" "yes" "no")`, want: String("yes")},
+		{src: `(if '() "yes" "no")`, want: String("yes")},
+		// 2-arm if returns nil when falsy.
+		{src: `(if false "yes")`, want: Nil{}},
+		{src: `(if nil "yes")`, want: Nil{}},
+		{src: `(if true "yes")`, want: String("yes")},
+		// Laziness: untaken branch is never evaluated.
+		{src: `(if true 99 (/ 1 0))`, want: Int(99)},
+		{src: `(if false nonexistent-symbol 77)`, want: Int(77)},
+	}
+
+	for _, tc := range tests {
+		got := evalMust(t, env, tc.src)
+		if !Equal(got, tc.want) {
+			t.Errorf("EvalString(%q) = %s, want %s", tc.src, Format(got), Format(tc.want))
+		}
+	}
+}
+
+func TestEvalDefineAndRecursion(t *testing.T) {
+	env := DefaultEnv()
+
+	got := evalMust(t, env, `
+		(define base 10)
+		(define (fact n)
+			(if (<= n 1)
+				1
+				(* n (fact (- n 1)))))
+		(+ base (fact 5))
+	`)
+	if !Equal(got, Int(130)) {
+		t.Fatalf("got %s, want 130", Format(got))
+	}
+
+	sum := evalMust(t, env, `
+		(define (sum-list xs)
+			(if (non-empty? xs)
+				(+ (first xs) (sum-list (rest xs)))
+				0))
+		(sum-list '(10 20 30 40))
+	`)
+	if !Equal(sum, Int(100)) {
+		t.Fatalf("sum-list = %s, want 100", Format(sum))
+	}
+}
+
+func TestEvalLambdaAndNestedClosures(t *testing.T) {
+	env := DefaultEnv()
+
+	iife := evalMust(t, env, `((lambda (x y) (+ x y)) 3 4)`)
+	if !Equal(iife, Int(7)) {
+		t.Fatalf("IIFE = %s, want 7", Format(iife))
+	}
+
+	curried := evalMust(t, env, `
+		(define (make-adder n)
+			(lambda (x) (+ n x)))
+		(define add10 (make-adder 10))
+		(define add100 (make-adder 100))
+		(list (add10 5) (add100 5) ((make-adder 1) 2))
+	`)
+	wantCurried := List{Items: []Value{Int(15), Int(105), Int(3)}}
+	if !Equal(curried, wantCurried) {
+		t.Fatalf("curried = %s, want %s", Format(curried), Format(wantCurried))
+	}
+
+	threeLevel := evalMust(t, env, `
+		(define (make-linear m)
+			(lambda (b)
+				(lambda (x) (+ (* m x) b))))
+		(((make-linear 2) 5) 10)
+	`)
+	if !Equal(threeLevel, Int(25)) {
+		t.Fatalf("threeLevel = %s, want 25", Format(threeLevel))
+	}
+}
+
+func TestEvalLexicalScopingProof(t *testing.T) {
+	env := DefaultEnv()
+
+	// get-x must resolve x from its definition environment (10), not the caller's let (999).
+	got := evalMust(t, env, `
+		(define x 10)
+		(define (get-x) x)
+		(let ((x 999))
+			(get-x))
+	`)
+	if !Equal(got, Int(10)) {
+		t.Fatalf("lexical lookup = %s, want 10", Format(got))
+	}
+
+	// Parallel let: (y x) sees outer x=1, not sibling x=2; outer x remains 1 afterwards.
+	parallel := evalMust(t, env, `
+		(let ((x 1))
+			(let ((inner (let ((x 2) (y x)) (list x y))))
+				(list inner x)))
+	`)
+	want := List{Items: []Value{
+		List{Items: []Value{Int(2), Int(1)}},
+		Int(1),
+	}}
+	if !Equal(parallel, want) {
+		t.Fatalf("parallel let = %s, want %s", Format(parallel), Format(want))
+	}
+}
+
+func TestEvalBuiltins(t *testing.T) {
+	env := DefaultEnv()
+
+	// Verify cons does not mutate an existing list binding.
+	consCheck := evalMust(t, env, `
+		(define xs '(2 3))
+		(define ys (cons 1 xs))
+		(list ys xs)
+	`)
+	wantCons := List{Items: []Value{
+		List{Items: []Value{Int(1), Int(2), Int(3)}},
+		List{Items: []Value{Int(2), Int(3)}},
+	}}
+	if !Equal(consCheck, wantCons) {
+		t.Fatalf("consCheck = %s, want %s", Format(consCheck), Format(wantCons))
+	}
+
+	tests := []struct {
+		src  string
+		want Value
+	}{
+		{src: `(first '(10 20 30))`, want: Int(10)},
+		{src: `(rest '(10 20 30))`, want: List{Items: []Value{Int(20), Int(30)}}},
+		{src: `(rest '(10))`, want: List{}},
+		{src: `(list)`, want: List{}},
+		{src: `(list 1 "two" true nil)`, want: List{Items: []Value{Int(1), String("two"), Bool(true), Nil{}}}},
+		{src: `(count '(a b c))`, want: Int(3)},
+		{src: `(count "a—b")`, want: Int(3)},
+		{src: `(count nil)`, want: Int(0)},
+		{src: `(eq? '(1 2) (list 1 2))`, want: Bool(true)},
+		{src: `(eq? nil '())`, want: Bool(false)},
+		{src: `(string? "hi")`, want: Bool(true)},
+		{src: `(string? 42)`, want: Bool(false)},
+		{src: `(number? 42)`, want: Bool(true)},
+		{src: `(number? "42")`, want: Bool(false)},
+		{src: `(non-empty? '(1))`, want: Bool(true)},
+		{src: `(non-empty? '())`, want: Bool(false)},
+		{src: `(non-empty? "x")`, want: Bool(true)},
+		{src: `(non-empty? "")`, want: Bool(false)},
+		{src: `(non-empty? nil)`, want: Bool(false)},
+		{src: `(+)`, want: Int(0)},
+		{src: `(+ 1 2 3 4)`, want: Int(10)},
+		{src: `(- 5)`, want: Int(-5)},
+		{src: `(- 20 5 3)`, want: Int(12)},
+		{src: `(*)`, want: Int(1)},
+		{src: `(* 2 3 4)`, want: Int(24)},
+		{src: `(/ 20 4 2)`, want: Int(2)},
+		{src: `(= 3 3 3)`, want: Bool(true)},
+		{src: `(= 3 3 4)`, want: Bool(false)},
+		{src: `(< 1 2 3)`, want: Bool(true)},
+		{src: `(<= 1 1 2)`, want: Bool(true)},
+		{src: `(> 5 3 1)`, want: Bool(true)},
+		{src: `(>= 5 5 2)`, want: Bool(true)},
+		{src: `(min-val '(30 10 20))`, want: Int(10)},
+		{src: `(max-val '(30 10 20))`, want: Int(30)},
+	}
+
+	for _, tc := range tests {
+		got := evalMust(t, env, tc.src)
+		if !Equal(got, tc.want) {
+			t.Errorf("EvalString(%q) = %s, want %s", tc.src, Format(got), Format(tc.want))
+		}
+	}
+}
+
+func TestEvalErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		src       string
+		wantInMsg string
+	}{
+		{
+			name:      "undefined symbol",
+			src:       `missing-var`,
+			wantInMsg: "undefined symbol",
+		},
+		{
+			name:      "empty list evaluation",
+			src:       `()`,
+			wantInMsg: "empty list",
+		},
+		{
+			name:      "call non-function",
+			src:       `(42 1)`,
+			wantInMsg: "cannot call non-function",
+		},
+		{
+			name:      "closure arity mismatch",
+			src:       `((lambda (a b) (+ a b)) 1)`,
+			wantInMsg: "expects 2 argument(s), got 1",
+		},
+		{
+			name:      "builtin arity mismatch",
+			src:       `(first 1 2)`,
+			wantInMsg: "expects 1 argument(s), got 2",
+		},
+		{
+			name:      "duplicate lambda parameter",
+			src:       `(lambda (x x) x)`,
+			wantInMsg: "duplicate lambda parameter",
+		},
+		{
+			name:      "duplicate define parameter",
+			src:       `(define (f x x) x)`,
+			wantInMsg: "duplicate define parameter",
+		},
+		{
+			name:      "duplicate let binding",
+			src:       `(let ((x 1) (x 2)) x)`,
+			wantInMsg: "duplicate let binding",
+		},
+		{
+			name:      "first on empty list",
+			src:       `(first '())`,
+			wantInMsg: "non-empty list",
+		},
+		{
+			name:      "rest on empty list",
+			src:       `(rest '())`,
+			wantInMsg: "non-empty list",
+		},
+		{
+			name:      "division by zero",
+			src:       `(/ 10 0)`,
+			wantInMsg: "division by zero",
+		},
+		{
+			name:      "min-val on empty list",
+			src:       `(min-val '())`,
+			wantInMsg: "non-empty list",
+		},
+		{
+			name:      "max-val on non-integer element",
+			src:       `(max-val '(1 "two"))`,
+			wantInMsg: "integer arguments",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := DefaultEnv()
+			_, err := EvalString(tc.src, env)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			var ee *EvalError
+			if !errors.As(err, &ee) {
+				t.Fatalf("expected *EvalError, got %T (%v)", err, err)
+			}
+			if !strings.Contains(ee.Message, tc.wantInMsg) {
+				t.Errorf("EvalError.Message = %q, want substring %q", ee.Message, tc.wantInMsg)
+			}
+		})
+	}
+}
+
+func TestEvalDAGFixtureEndToEnd(t *testing.T) {
+	fixturePath := filepath.Join("testdata", "eval_dag.sexp")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error: %v", fixturePath, err)
+	}
+
+	root, err := ParseOne(string(raw))
+	if err != nil {
+		t.Fatalf("ParseOne(%s) error: %v", fixturePath, err)
+	}
+
+	dagList, ok := root.(List)
+	if !ok {
+		t.Fatalf("expected List root, got %T", root)
+	}
+
+	env := DefaultEnv()
+	loaded := 0
+
+	for _, entry := range dagList.Items[1:] {
+		node, ok := entry.(List)
+		if !ok || len(node.Items) == 0 || !Equal(node.Items[0], Symbol("node")) {
+			continue
+		}
+		for _, field := range node.Items[1:] {
+			pair, ok := field.(List)
+			if !ok || len(pair.Items) != 2 || !Equal(pair.Items[0], Symbol("body")) {
+				continue
+			}
+			if _, err := Eval(pair.Items[1], env); err != nil {
+				t.Fatalf("loading node body failed: %v\nexpr: %s", err, Format(pair.Items[1]))
+			}
+			loaded++
+		}
+	}
+
+	if loaded != 12 {
+		t.Fatalf("loaded %d node bodies, want 12", loaded)
+	}
+
+	// Valid scoring path.
+	res1 := evalMust(t, env, `(main '(30 10 20) "sensor-a")`)
+	want1 := List{Items: []Value{
+		List{Items: []Value{String("v1"), String("sensor-a")}},
+		Int(100),
+	}}
+	if !Equal(res1, want1) {
+		t.Fatalf("main valid = %s, want %s", Format(res1), Format(want1))
+	}
+
+	// Exercises strip-nil, clamp-outlier, and pad-label empty-string fallback.
+	res2 := evalMust(t, env, `(main '(nil 1500 500) "")`)
+	want2 := List{Items: []Value{
+		List{Items: []Value{String("v1"), String("default")}},
+		Int(100),
+	}}
+	if !Equal(res2, want2) {
+		t.Fatalf("main edge cases = %s, want %s", Format(res2), Format(want2))
+	}
+
+	// Planted bug: uniform window triggers division by zero inside fn:calc-ratio@1.
+	_, err = EvalString(`(main '(42 42 42) "sensor-a")`, env)
+	if err == nil {
+		t.Fatalf("expected division by zero error on uniform window, got nil")
+	}
+	var ee *EvalError
+	if !errors.As(err, &ee) {
+		t.Fatalf("expected *EvalError, got %T (%v)", err, err)
+	}
+	if !strings.Contains(ee.Message, "division by zero") {
+		t.Fatalf("expected division by zero error, got %q", ee.Message)
+	}
+}

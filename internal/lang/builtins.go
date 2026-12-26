@@ -1,0 +1,313 @@
+package lang
+
+import (
+	"sort"
+	"unicode/utf8"
+)
+
+type builtinEntry struct {
+	name string
+	fn   func([]Value) (Value, error)
+}
+
+var defaultBuiltins = []builtinEntry{
+	// Core list primitives.
+	{name: "cons", fn: builtinCons},
+	{name: "first", fn: builtinFirst},
+	{name: "rest", fn: builtinRest},
+	{name: "list", fn: builtinList},
+	{name: "count", fn: builtinCount},
+
+	// Core predicates.
+	{name: "eq?", fn: builtinEq},
+	{name: "string?", fn: builtinStringP},
+	{name: "number?", fn: builtinNumberP},
+	{name: "non-empty?", fn: builtinNonEmptyP},
+
+	// Integer arithmetic.
+	{name: "+", fn: builtinAdd},
+	{name: "-", fn: builtinSub},
+	{name: "*", fn: builtinMul},
+	{name: "/", fn: builtinDiv},
+
+	// Integer comparisons.
+	{name: "=", fn: makeIntCompare("=", func(a, b int64) bool { return a == b })},
+	{name: "<", fn: makeIntCompare("<", func(a, b int64) bool { return a < b })},
+	{name: "<=", fn: makeIntCompare("<=", func(a, b int64) bool { return a <= b })},
+	{name: ">", fn: makeIntCompare(">", func(a, b int64) bool { return a > b })},
+	{name: ">=", fn: makeIntCompare(">=", func(a, b int64) bool { return a >= b })},
+
+	// List extrema helpers (used by window-bounds).
+	{name: "min-val", fn: makeListExtremum("min-val", func(cur, candidate int64) bool { return candidate < cur })},
+	{name: "max-val", fn: makeListExtremum("max-val", func(cur, candidate int64) bool { return candidate > cur })},
+}
+
+// SpecialForms returns the names of the core evaluator special forms.
+func SpecialForms() []string {
+	return []string{"quote", "if", "define", "lambda", "let"}
+}
+
+// BuiltinNames returns the sorted names of all primitives registered in DefaultEnv.
+func BuiltinNames() []string {
+	names := make([]string, len(defaultBuiltins))
+	for i, entry := range defaultBuiltins {
+		names[i] = entry.name
+	}
+	sort.Strings(names)
+	return names
+}
+
+// DefaultEnv returns a new root environment populated with core list, predicate,
+// arithmetic, and comparison primitives.
+func DefaultEnv() *Env {
+	env := NewEnv(nil)
+	for _, entry := range defaultBuiltins {
+		env.Define(entry.name, &Builtin{Name: entry.name, Fn: entry.fn})
+	}
+	return env
+}
+
+func builtinCons(args []Value) (Value, error) {
+	if err := requireArity("cons", args, 2); err != nil {
+		return nil, err
+	}
+	tail, err := requireList("cons", args[1])
+	if err != nil {
+		return nil, err
+	}
+	items := make([]Value, 1+len(tail.Items))
+	items[0] = args[0]
+	copy(items[1:], tail.Items)
+	return List{Items: items}, nil
+}
+
+func builtinFirst(args []Value) (Value, error) {
+	if err := requireArity("first", args, 1); err != nil {
+		return nil, err
+	}
+	xs, err := requireNonEmptyList("first", args[0])
+	if err != nil {
+		return nil, err
+	}
+	return xs.Items[0], nil
+}
+
+func builtinRest(args []Value) (Value, error) {
+	if err := requireArity("rest", args, 1); err != nil {
+		return nil, err
+	}
+	xs, err := requireNonEmptyList("rest", args[0])
+	if err != nil {
+		return nil, err
+	}
+	tail := make([]Value, len(xs.Items)-1)
+	copy(tail, xs.Items[1:])
+	return List{Items: tail}, nil
+}
+
+func builtinList(args []Value) (Value, error) {
+	items := make([]Value, len(args))
+	copy(items, args)
+	return List{Items: items}, nil
+}
+
+func builtinCount(args []Value) (Value, error) {
+	if err := requireArity("count", args, 1); err != nil {
+		return nil, err
+	}
+	switch v := args[0].(type) {
+	case List:
+		return Int(len(v.Items)), nil
+	case String:
+		return Int(utf8.RuneCountInString(string(v))), nil
+	case Nil:
+		return Int(0), nil
+	default:
+		return nil, evalErrorf("count expects a list, string, or nil, got %s", Format(args[0]))
+	}
+}
+
+func builtinEq(args []Value) (Value, error) {
+	if err := requireArity("eq?", args, 2); err != nil {
+		return nil, err
+	}
+	return Bool(Equal(args[0], args[1])), nil
+}
+
+func builtinStringP(args []Value) (Value, error) {
+	if err := requireArity("string?", args, 1); err != nil {
+		return nil, err
+	}
+	_, ok := args[0].(String)
+	return Bool(ok), nil
+}
+
+func builtinNumberP(args []Value) (Value, error) {
+	if err := requireArity("number?", args, 1); err != nil {
+		return nil, err
+	}
+	_, ok := args[0].(Int)
+	return Bool(ok), nil
+}
+
+func builtinNonEmptyP(args []Value) (Value, error) {
+	if err := requireArity("non-empty?", args, 1); err != nil {
+		return nil, err
+	}
+	switch v := args[0].(type) {
+	case List:
+		return Bool(len(v.Items) > 0), nil
+	case String:
+		return Bool(len(v) > 0), nil
+	case Nil:
+		return Bool(false), nil
+	default:
+		return nil, evalErrorf("non-empty? expects a list, string, or nil, got %s", Format(args[0]))
+	}
+}
+
+func builtinAdd(args []Value) (Value, error) {
+	nums, err := requireInts("+", args)
+	if err != nil {
+		return nil, err
+	}
+	var sum int64
+	for _, n := range nums {
+		sum += n
+	}
+	return Int(sum), nil
+}
+
+func builtinSub(args []Value) (Value, error) {
+	if err := requireMinArity("-", args, 1); err != nil {
+		return nil, err
+	}
+	nums, err := requireInts("-", args)
+	if err != nil {
+		return nil, err
+	}
+	if len(nums) == 1 {
+		return Int(-nums[0]), nil
+	}
+	acc := nums[0]
+	for _, n := range nums[1:] {
+		acc -= n
+	}
+	return Int(acc), nil
+}
+
+func builtinMul(args []Value) (Value, error) {
+	nums, err := requireInts("*", args)
+	if err != nil {
+		return nil, err
+	}
+	var prod int64 = 1
+	for _, n := range nums {
+		prod *= n
+	}
+	return Int(prod), nil
+}
+
+func builtinDiv(args []Value) (Value, error) {
+	if err := requireMinArity("/", args, 2); err != nil {
+		return nil, err
+	}
+	nums, err := requireInts("/", args)
+	if err != nil {
+		return nil, err
+	}
+	acc := nums[0]
+	for _, n := range nums[1:] {
+		if n == 0 {
+			return nil, evalErrorf("division by zero")
+		}
+		acc /= n
+	}
+	return Int(acc), nil
+}
+
+func makeIntCompare(name string, cmp func(a, b int64) bool) func([]Value) (Value, error) {
+	return func(args []Value) (Value, error) {
+		if err := requireMinArity(name, args, 2); err != nil {
+			return nil, err
+		}
+		nums, err := requireInts(name, args)
+		if err != nil {
+			return nil, err
+		}
+		for i := 0; i < len(nums)-1; i++ {
+			if !cmp(nums[i], nums[i+1]) {
+				return Bool(false), nil
+			}
+		}
+		return Bool(true), nil
+	}
+}
+
+func makeListExtremum(name string, better func(cur, candidate int64) bool) func([]Value) (Value, error) {
+	return func(args []Value) (Value, error) {
+		if err := requireArity(name, args, 1); err != nil {
+			return nil, err
+		}
+		xs, err := requireNonEmptyList(name, args[0])
+		if err != nil {
+			return nil, err
+		}
+		nums, err := requireInts(name, xs.Items)
+		if err != nil {
+			return nil, err
+		}
+		best := nums[0]
+		for _, n := range nums[1:] {
+			if better(best, n) {
+				best = n
+			}
+		}
+		return Int(best), nil
+	}
+}
+
+func requireArity(name string, args []Value, want int) error {
+	if len(args) != want {
+		return evalErrorf("%s expects %d argument(s), got %d", name, want, len(args))
+	}
+	return nil
+}
+
+func requireMinArity(name string, args []Value, min int) error {
+	if len(args) < min {
+		return evalErrorf("%s expects at least %d argument(s), got %d", name, min, len(args))
+	}
+	return nil
+}
+
+func requireList(name string, v Value) (List, error) {
+	xs, ok := v.(List)
+	if !ok {
+		return List{}, evalErrorf("%s expects a list, got %s", name, Format(v))
+	}
+	return xs, nil
+}
+
+func requireNonEmptyList(name string, v Value) (List, error) {
+	xs, err := requireList(name, v)
+	if err != nil {
+		return List{}, err
+	}
+	if len(xs.Items) == 0 {
+		return List{}, evalErrorf("%s expects a non-empty list, got ()", name)
+	}
+	return xs, nil
+}
+
+func requireInts(name string, args []Value) ([]int64, error) {
+	nums := make([]int64, len(args))
+	for i, arg := range args {
+		n, ok := arg.(Int)
+		if !ok {
+			return nil, evalErrorf("%s expects integer arguments, got %s", name, Format(arg))
+		}
+		nums[i] = int64(n)
+	}
+	return nums, nil
+}
