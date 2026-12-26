@@ -45,6 +45,7 @@ func (r *ToolRegistry) RegisterDefaults(workspaceDir ...string) {
 	for _, t := range SensoryTools(ws, prim) {
 		r.Register(t)
 	}
+	r.Register(HelpTool(r))
 	for _, t := range MutateTools(ws, prim) {
 		r.Register(t)
 	}
@@ -137,13 +138,26 @@ func IsToolAllowedForPolicy(t Tool, policy string) bool {
 func (r *ToolRegistry) Dispatch(ctx context.Context, name string, rawArgs json.RawMessage) (string, error) {
 	tool, ok := r.Tools[name]
 	if !ok {
-		return "", fmt.Errorf("tool not found: %s", name)
+		pol := SandboxPolicyFromContext(ctx)
+		alts := r.toolNamesForPolicy(pol)
+		return "", NewRejectionError(
+			"TOOL_NOT_FOUND",
+			fmt.Sprintf("tool not found: %s", name),
+			fmt.Sprintf("Tool %q is not registered. Call 'help' to inspect all permitted tools, or choose from: %s.", name, strings.Join(alts, ", ")),
+			alts...,
+		)
 	}
 
 	var args map[string]interface{}
 	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return "", fmt.Errorf("failed to parse tool arguments: %w", err)
+			return "", &RejectionError{
+				Code:         "INVALID_ARGS",
+				Message:      fmt.Sprintf("failed to parse tool arguments: %v", err),
+				Hint:         fmt.Sprintf("Provide valid JSON object arguments for tool %q. Call 'help' to inspect required arguments.", name),
+				Alternatives: []string{name, "help"},
+				Err:          err,
+			}
 		}
 	} else {
 		args = make(map[string]interface{})
@@ -155,18 +169,41 @@ func (r *ToolRegistry) Dispatch(ctx context.Context, name string, rawArgs json.R
 // DispatchWithPolicy validates that the named tool is permitted under the active sandbox policy
 // before parsing arguments and invoking the tool function (ADR 023).
 func (r *ToolRegistry) DispatchWithPolicy(ctx context.Context, policy string, name string, rawArgs json.RawMessage) (string, error) {
+	pol := NormalizeSandboxPolicy(policy)
+	ctx = WithSandboxPolicy(ctx, pol)
+
 	tool, ok := r.Tools[name]
 	if !ok {
-		return "", fmt.Errorf("tool not found: %s", name)
+		alts := r.toolNamesForPolicy(pol)
+		return "", NewRejectionError(
+			"TOOL_NOT_FOUND",
+			fmt.Sprintf("tool not found: %s", name),
+			fmt.Sprintf("Tool %q is not registered under %q policy. Call 'help' to inspect permitted tools, or choose from: %s.", name, pol, strings.Join(alts, ", ")),
+			alts...,
+		)
 	}
-	if !IsToolAllowedForPolicy(tool, policy) {
-		pol := strings.ToLower(strings.TrimSpace(policy))
-		if pol == "" {
-			pol = string(domain.SandboxPolicyStandard)
-		}
-		return "", fmt.Errorf("security error: tool %q (category %q) is prohibited under %q sandbox policy", name, tool.Category, pol)
+	if !IsToolAllowedForPolicy(tool, pol) {
+		alts := r.toolNamesForPolicy(pol)
+		return "", NewRejectionError(
+			"POLICY_DENIED",
+			fmt.Sprintf("security error: tool %q (category %q) is prohibited under %q sandbox policy", name, tool.Category, pol),
+			fmt.Sprintf("Tool %q is disabled under %q policy. Call 'help' to view allowed capabilities, or use one of: %s.", name, pol, strings.Join(alts, ", ")),
+			alts...,
+		)
 	}
 	return r.Dispatch(ctx, name, rawArgs)
+}
+
+func (r *ToolRegistry) toolNamesForPolicy(policy string) []string {
+	if r == nil {
+		return nil
+	}
+	allowed := r.GetToolsForPolicy(policy)
+	names := make([]string, 0, len(allowed))
+	for _, t := range allowed {
+		names = append(names, t.Name)
+	}
+	return names
 }
 
 // categoryPriority maps ToolCategory to deterministic sequence weights.

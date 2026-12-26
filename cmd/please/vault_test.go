@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bartkleypas/please/internal/domain"
+	"github.com/bartkleypas/please/internal/engine"
 	"github.com/bartkleypas/please/internal/graph"
 	"github.com/bartkleypas/please/internal/storage"
 )
@@ -122,5 +126,63 @@ func TestDecryptSQLiteVault(t *testing.T) {
 	}
 	if string(decBlob.Payload) != blobPayload {
 		t.Errorf("expected blob payload %q, got %q", blobPayload, string(decBlob.Payload))
+	}
+}
+
+func TestVaultExportJSONL(t *testing.T) {
+	tempDir := t.TempDir()
+	dbPath := filepath.Join(tempDir, "export_vault.db")
+
+	store, err := storage.NewSQLiteStorage(dbPath, "")
+	if err != nil {
+		t.Fatalf("failed to create sqlite storage: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	root := &graph.Node{ID: "0001-root", Role: domain.RoleSystem, Content: "System", Timestamp: base}
+	user := &graph.Node{ID: "0002-user", ParentID: "0001-root", Role: domain.RoleUser, Content: "Hi", Timestamp: base.Add(time.Second)}
+	asst := &graph.Node{ID: "0003-asst", ParentID: "0002-user", Role: domain.RoleAssistant, Content: "Hello", Timestamp: base.Add(2 * time.Second)}
+	engine.StampNodeProvenance(asst, engine.TurnProvenance{
+		HarnessVersion:   "v0.3.3",
+		GitSHA:           "abc123456789",
+		TimestampUTC:     base.Add(2 * time.Second).Format(time.RFC3339),
+		Model:            "gemma4:26b",
+		SandboxPolicy:    "standard",
+		ContextShaper:    "sigmoid",
+		SystemPrefixHash: "deadbeef00112233",
+		PromptHash:       "cafebabe44556677",
+		MessageCount:     3,
+		PromptChars:      42,
+	})
+
+	for _, n := range []*graph.Node{root, user, asst} {
+		if err := store.SaveNode(n); err != nil {
+			t.Fatalf("SaveNode(%s) failed: %v", n.ID, err)
+		}
+	}
+	if err := store.SaveSessionHead("main", "0003-asst"); err != nil {
+		t.Fatalf("SaveSessionHead failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := exportVaultJSONL(dbPath, "", "main", &buf); err != nil {
+		t.Fatalf("exportVaultJSONL failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines, got %d:\n%s", len(lines), buf.String())
+	}
+
+	var last vaultExportRecord
+	if err := json.Unmarshal([]byte(lines[2]), &last); err != nil {
+		t.Fatalf("failed to parse exported JSONL line: %v", err)
+	}
+	if last.ID != "0003-asst" || last.Provenance == nil {
+		t.Fatalf("expected assistant record with provenance, got: %+v", last)
+	}
+	if last.Provenance.SystemPrefixHash != "deadbeef00112233" || last.Provenance.Model != "gemma4:26b" {
+		t.Errorf("unexpected exported provenance: %+v", last.Provenance)
 	}
 }

@@ -105,27 +105,56 @@ func ValidateSafePath(workspaceDir, path string, primaryWorkspace ...string) (st
 	// Boundary check against canonical workspace root
 	rel, err := filepath.Rel(absRoot, canonicalPath)
 	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", fmt.Errorf("security error: path '%s' is outside of workspace root (%s)", path, absRoot)
+		return "", NewRejectionError(
+			"PATH_OUTSIDE_WORKSPACE",
+			fmt.Sprintf("security error: path '%s' is outside of workspace root (%s)", path, absRoot),
+			"Use a relative path inside the active workspace root. Call 'list_directory' with path '.' to inspect workspace files.",
+			"list_directory", "grep_search",
+		)
 	}
 
 	// Quarantine check on requested path, relative path, and resolved canonical path
 	if matched, quarantined := isQuarantinedPath(path); quarantined {
-		return "", fmt.Errorf("security error: path '%s' matches quarantined sensitive pattern '%s'", path, matched)
+		return "", quarantinedPathRejection(path, matched, false)
 	}
 	if matched, quarantined := isQuarantinedPath(rel); quarantined {
-		return "", fmt.Errorf("security error: path '%s' matches quarantined sensitive pattern '%s'", path, matched)
+		return "", quarantinedPathRejection(path, matched, false)
 	}
 	if matched, quarantined := isQuarantinedPath(canonicalPath); quarantined {
-		return "", fmt.Errorf("security error: path '%s' resolves to quarantined sensitive pattern '%s'", path, matched)
+		return "", quarantinedPathRejection(path, matched, true)
 	}
 
 	// Quarantine workspace-relative .please runtime directory without blocking worktrees rooted under ~/.please/worktrees
 	relSlash := filepath.ToSlash(rel)
 	if relSlash == ".please" || strings.HasPrefix(relSlash, ".please/") || strings.Contains(relSlash, "/.please/") {
-		return "", fmt.Errorf("security error: path '%s' matches quarantined sensitive pattern '.please'", path)
+		return "", quarantinedPathRejection(path, ".please", false)
 	}
 
 	return canonicalPath, nil
+}
+
+func quarantinedPathRejection(path, matched string, resolved bool) *RejectionError {
+	verb := "matches"
+	if resolved {
+		verb = "resolves to"
+	}
+	msg := fmt.Sprintf("security error: path '%s' %s quarantined sensitive pattern '%s'", path, verb, matched)
+	switch matched {
+	case ".please", "vault.db", "config.json":
+		return NewRejectionError(
+			"PATH_QUARANTINED",
+			msg,
+			"Harness runtime state (.please/, vault.db, config.json) is quarantined (ADR 011/023). Use native tools ('help', 'memory_recall', 'inspect_receipt') instead of reading runtime files directly.",
+			"help", "memory_recall", "inspect_receipt",
+		)
+	default:
+		return NewRejectionError(
+			"PATH_QUARANTINED",
+			msg,
+			"Credential and secret files are quarantined from direct tool access. Work with non-sensitive project source files or call 'list_directory' to find safe paths.",
+			"list_directory", "help",
+		)
+	}
 }
 
 // canonicalizePath resolves symlinks on existing ancestors of a path
@@ -159,7 +188,12 @@ func canonicalizePath(p string) string {
 func getStringArg(args map[string]interface{}, key string) (string, error) {
 	val, ok := args[key].(string)
 	if !ok {
-		return "", fmt.Errorf("missing or invalid '%s' argument", key)
+		return "", NewRejectionError(
+			"MISSING_ARGUMENT",
+			fmt.Sprintf("missing or invalid '%s' argument", key),
+			fmt.Sprintf("Provide a string value for required argument '%s'. Call 'help' to inspect tool argument requirements.", key),
+			"help",
+		)
 	}
 	return val, nil
 }

@@ -74,7 +74,12 @@ func sanitizeEnvironment() []string {
 func ParseAndValidatePipeline(command string, allowedList []string) error {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
-		return fmt.Errorf("empty command")
+		return NewRejectionError(
+			"EMPTY_COMMAND",
+			"empty command",
+			"Provide a non-empty shell command using an allow-listed binary, or call 'help' to inspect available native tools.",
+			"help",
+		)
 	}
 
 	// Permissive mode allows all commands if nil allowedList provided
@@ -84,10 +89,20 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 
 	// 1. Forbid dangerous subshell substitutions and privileged escalations
 	if strings.Contains(trimmed, "$(") || strings.Contains(trimmed, "`") {
-		return fmt.Errorf("security error: subshell execution ($(...) or backticks) is prohibited in sandbox")
+		return NewRejectionError(
+			"SUBSHELL_PROHIBITED",
+			"security error: subshell execution ($(...) or backticks) is prohibited in sandbox",
+			"Avoid $(...) and backticks. Run commands as separate sequential steps, pipe with '|', or use native tools (read_file, grep_search, list_directory).",
+			"read_file", "grep_search", "list_directory",
+		)
 	}
 	if strings.Contains(trimmed, "<(") || strings.Contains(trimmed, ">(") {
-		return fmt.Errorf("security error: process substitution (<(...) or >(...)) is prohibited in sandbox")
+		return NewRejectionError(
+			"PROCESS_SUB_PROHIBITED",
+			"security error: process substitution (<(...) or >(...)) is prohibited in sandbox",
+			"Avoid <(...) and >(...). Pipe commands with '|' or compare files with 'diff' / native read_file.",
+			"read_file", "diff",
+		)
 	}
 
 	// 2. Split pipeline on shell separators: &&, ||, ;, |, and newlines
@@ -113,7 +128,12 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 
 		// Disallow sudo explicitly
 		if rawBinary == "sudo" {
-			return fmt.Errorf("security error: sudo is strictly prohibited")
+			return NewRejectionError(
+				"SUDO_PROHIBITED",
+				"security error: sudo is strictly prohibited",
+				"Run workspace-scoped commands without privilege escalation, or use native file tools (read_file, edit_file, write_file).",
+				"read_file", "edit_file", "write_file",
+			)
 		}
 
 		// Extract base name if full path is used (e.g. /usr/bin/git -> git)
@@ -128,7 +148,20 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 		}
 
 		if !allowed {
-			return fmt.Errorf("security error: command '%s' is not in the allow-list under active sandbox policy", binary)
+			if binary == "please" || binary == "please-acp" {
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+					"Subprocess 'please' is blocked by ADR 023. Use native in-process tools instead: call 'help' for the full capability map, or use 'memory_recall', 'inspect_receipt', or 'spawn_subagent'.",
+					"help", "memory_recall", "inspect_receipt", "spawn_subagent",
+				)
+			}
+			return NewRejectionError(
+				"COMMAND_NOT_ALLOWED",
+				fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+				fmt.Sprintf("Command %q is not allow-listed. Use native tools (read_file, grep_search, edit_file, write_file, list_directory, help) or an allowed binary: %s.", binary, strings.Join(allowedList, ", ")),
+				"help", "read_file", "grep_search", "edit_file",
+			)
 		}
 	}
 
