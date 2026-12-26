@@ -1,16 +1,41 @@
 package lang
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
 
 // EvalError represents a runtime evaluation error (undefined symbol, arity,
-// type mismatch, division by zero, etc.).
+// type mismatch, division by zero, etc.) with optional lexical call-frame attribution.
 type EvalError struct {
 	Message string
+	Frames  []string // Innermost-to-outermost call frame labels
 }
 
 // Error implements the error interface.
 func (e *EvalError) Error() string {
 	return "sexp eval error: " + e.Message
+}
+
+// FormatStack returns a human-readable call stack string (innermost -> outermost),
+// or "" if no call frames were recorded.
+func (e *EvalError) FormatStack() string {
+	if e == nil || len(e.Frames) == 0 {
+		return ""
+	}
+	return strings.Join(e.Frames, " <- ")
+}
+
+func appendEvalFrame(err error, frame string) error {
+	if err == nil || frame == "" {
+		return err
+	}
+	var evalErr *EvalError
+	if errors.As(err, &evalErr) && evalErr != nil {
+		evalErr.Frames = append(evalErr.Frames, frame)
+	}
+	return err
 }
 
 func evalErrorf(format string, args ...any) error {
@@ -67,6 +92,10 @@ func Eval(expr Value, env *Env) (Value, error) {
 				return evalLambda(v.Items[1:], env)
 			case "let":
 				return evalLet(v.Items[1:], env)
+			case "and":
+				return evalAnd(v.Items[1:], env)
+			case "or":
+				return evalOr(v.Items[1:], env)
 			}
 		}
 
@@ -125,6 +154,36 @@ func evalIf(args []Value, env *Env) (Value, error) {
 		return Eval(args[2], env)
 	}
 	return Nil{}, nil
+}
+
+func evalAnd(args []Value, env *Env) (Value, error) {
+	var result Value = Bool(true)
+	for _, arg := range args {
+		val, err := Eval(arg, env)
+		if err != nil {
+			return nil, err
+		}
+		if !isTruthy(val) {
+			return val, nil
+		}
+		result = val
+	}
+	return result, nil
+}
+
+func evalOr(args []Value, env *Env) (Value, error) {
+	var result Value = Bool(false)
+	for _, arg := range args {
+		val, err := Eval(arg, env)
+		if err != nil {
+			return nil, err
+		}
+		if isTruthy(val) {
+			return val, nil
+		}
+		result = val
+	}
+	return result, nil
 }
 
 func evalDefine(args []Value, env *Env) (Value, error) {
@@ -262,7 +321,8 @@ func evalCall(opExpr Value, argExprs []Value, env *Env) (Value, error) {
 func Apply(fnVal Value, evalArgs []Value) (Value, error) {
 	switch fn := fnVal.(type) {
 	case *Builtin:
-		return fn.Fn(evalArgs)
+		val, err := fn.Fn(evalArgs)
+		return val, appendEvalFrame(err, fn.Name)
 
 	case *Closure:
 		if len(evalArgs) != len(fn.Params) {
@@ -274,11 +334,19 @@ func Apply(fnVal Value, evalArgs []Value) (Value, error) {
 		for i, param := range fn.Params {
 			callEnv.Define(param, evalArgs[i])
 		}
-		return EvalAll(fn.Body, callEnv)
+		val, err := EvalAll(fn.Body, callEnv)
+		return val, appendEvalFrame(err, closureFrameName(fn))
 
 	default:
 		return nil, evalErrorf("cannot call non-function value %s", Format(fnVal))
 	}
+}
+
+func closureFrameName(c *Closure) string {
+	if c.Name != "" {
+		return c.Name
+	}
+	return "<lambda>"
 }
 
 func extractParamNames(items []Value, formName string) ([]string, error) {

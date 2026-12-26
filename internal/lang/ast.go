@@ -1,6 +1,8 @@
 package lang
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -188,6 +190,12 @@ func Format(v Value) string {
 		return ""
 	}
 	return v.String()
+}
+
+// Hash returns the deterministic SHA-256 hex digest of the canonical Format(v) serialization.
+func Hash(v Value) string {
+	sum := sha256.Sum256([]byte(Format(v)))
+	return hex.EncodeToString(sum[:])
 }
 
 // PrettyPrint formats v as a deterministic, 2-space indented S-expression.

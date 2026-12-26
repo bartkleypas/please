@@ -391,4 +391,108 @@ func TestEvalDAGFixtureEndToEnd(t *testing.T) {
 	if !strings.Contains(ee.Message, "division by zero") {
 		t.Fatalf("expected division by zero error, got %q", ee.Message)
 	}
+	if len(ee.Frames) < 2 || ee.Frames[0] != "/" || ee.Frames[len(ee.Frames)-1] != "main" {
+		t.Fatalf("expected call-frame stack starting at '/' and ending at 'main', got %v", ee.Frames)
+	}
+}
+
+func TestEvalShortCircuitAndOr(t *testing.T) {
+	env := DefaultEnv()
+
+	tests := []struct {
+		src  string
+		want Value
+	}{
+		{`(and)`, Bool(true)},
+		{`(and 1 2 3)`, Int(3)},
+		{`(and true false (/ 1 0))`, Bool(false)},
+		{`(and nil (/ 1 0))`, Nil{}},
+		{`(and 0 "" '())`, List{Items: []Value{}}}, // Clojure-style truthiness
+		{`(or)`, Bool(false)},
+		{`(or false nil 42 (/ 1 0))`, Int(42)},
+		{`(or true (/ 1 0))`, Bool(true)},
+		{`(or false nil)`, Nil{}},
+		{`(or nil false)`, Bool(false)},
+	}
+
+	for _, tt := range tests {
+		got := evalMust(t, env, tt.src)
+		if !Equal(got, tt.want) {
+			t.Errorf("Eval(%q) = %s, want %s", tt.src, Format(got), Format(tt.want))
+		}
+	}
+}
+
+func TestEvalLayer0PolishBuiltins(t *testing.T) {
+	env := DefaultEnv()
+
+	tests := []struct {
+		src  string
+		want Value
+	}{
+		{`(not false)`, Bool(true)},
+		{`(not nil)`, Bool(true)},
+		{`(not true)`, Bool(false)},
+		{`(not 0)`, Bool(false)},
+		{`(null? nil)`, Bool(true)},
+		{`(null? '())`, Bool(true)},
+		{`(null? '(1))`, Bool(false)},
+		{`(null? "")`, Bool(false)},
+		{`(string-append)`, String("")},
+		{`(string-append "hello" " " "please")`, String("hello please")},
+		{`(apply + '(1 2 3 4))`, Int(10)},
+		{`(apply (lambda (a b) (+ a (* b 10))) '(3 4))`, Int(43)},
+	}
+
+	for _, tt := range tests {
+		got := evalMust(t, env, tt.src)
+		if !Equal(got, tt.want) {
+			t.Errorf("Eval(%q) = %s, want %s", tt.src, Format(got), Format(tt.want))
+		}
+	}
+}
+
+func TestEvalErrorFramesAndFormatStack(t *testing.T) {
+	env := DefaultEnv()
+	src := `
+		(define (inner x) (/ 10 x))
+		(define (outer x) (inner x))
+		(outer 0)
+	`
+	_, err := EvalString(src, env)
+	var ee *EvalError
+	if !errors.As(err, &ee) {
+		t.Fatalf("expected *EvalError, got %T (%v)", err, err)
+	}
+	wantStack := "/ <- inner <- outer"
+	if got := ee.FormatStack(); got != wantStack {
+		t.Errorf("FormatStack() = %q, want %q (frames=%v)", got, wantStack, ee.Frames)
+	}
+}
+
+func TestHashCanonicalContentAddressing(t *testing.T) {
+	v1, err := ParseOne(`(policy  (curve "sigmoid") ; comment
+		(budget 32768))`)
+	if err != nil {
+		t.Fatalf("ParseOne(v1) error: %v", err)
+	}
+	v2, err := ParseOne(`(policy (curve "sigmoid") (budget 32768))`)
+	if err != nil {
+		t.Fatalf("ParseOne(v2) error: %v", err)
+	}
+	v3, err := ParseOne(`(policy (curve "window") (budget 32768))`)
+	if err != nil {
+		t.Fatalf("ParseOne(v3) error: %v", err)
+	}
+
+	h1, h2, h3 := Hash(v1), Hash(v2), Hash(v3)
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-char SHA-256 hex digest, got len=%d (%q)", len(h1), h1)
+	}
+	if h1 != h2 {
+		t.Errorf("equivalent ASTs produced different hashes: %s vs %s", h1, h2)
+	}
+	if h1 == h3 {
+		t.Errorf("distinct ASTs collided on hash %s", h1)
+	}
 }

@@ -47,10 +47,10 @@ We introduce `internal/lang` as a **Layer 0 pure foundation package** (alongside
 Rather than collapsing the engine into a single monolith, we preserve the cohesive six-file decomposition proven in `please-ship`:
 * `token.go` — `Pos`, `TokenKind`, `Token`, `ParseError`, `Tokenize` (supporting `;` line comments, string escapes, `'expr` quote sugar, signed integers, booleans, `nil`, and symbols).
 * `parser.go` — `Parse` (multi-form), `ParseOne` (single-form with trailing-token rejection).
-* `ast.go` — Unified `Value` AST (`Int`, `String`, `Bool`, `Nil`, `Symbol`, `List`, `Closure`, `Builtin`), structural `Equal`, canonical deterministic `Format`, and `PrettyPrint`.
+* `ast.go` — Unified `Value` AST (`Int`, `String`, `Bool`, `Nil`, `Symbol`, `List`, `Closure`, `Builtin`), structural `Equal`, canonical deterministic `Format`, `PrettyPrint`, and content-addressing `Hash`.
 * `env.go` — Lexical `Env` with parent-chain lookup and mutation.
-* `eval.go` — `EvalError`, `Eval`, `EvalAll`, `EvalString`, `Apply`, and special forms (`quote`, `if`, `define`, `lambda`, `let`, `and`, `or`, `begin`).
-* `builtins.go` — `SpecialForms`, `BuiltinNames`, and `DefaultEnv` with arity-checked pure list, arithmetic, comparison, string, and predicate primitives.
+* `eval.go` — `EvalError` (with lexical `Frames` call-stack attribution), `Eval`, `EvalAll`, `EvalString`, `Apply`, and special forms (`quote`, `if`, `define`, `lambda`, `let`, `and`, `or`).
+* `builtins.go` — `SpecialForms`, `BuiltinNames`, and `DefaultEnv` with arity-checked pure list, predicate (`not`, `null?`, `eq?`, etc.), arithmetic, comparison, string (`string-append`), and higher-order (`apply`) primitives.
 
 ### 3. Explicit Boundary: Policies-as-Data, Not Forced Model Syntax
 * The **model-facing surface** in `please` remains the self-describing tool/verb projection (`help`, `ToolRegistry`, structured `RejectionEnvelope`). Models are never forced to author raw S-expressions to invoke workspace tools.

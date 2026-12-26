@@ -2,6 +2,7 @@ package lang
 
 import (
 	"sort"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -20,9 +21,15 @@ var defaultBuiltins = []builtinEntry{
 
 	// Core predicates.
 	{name: "eq?", fn: builtinEq},
+	{name: "not", fn: builtinNot},
+	{name: "null?", fn: builtinNullP},
 	{name: "string?", fn: builtinStringP},
 	{name: "number?", fn: builtinNumberP},
 	{name: "non-empty?", fn: builtinNonEmptyP},
+
+	// Strings & higher-order dispatch.
+	{name: "string-append", fn: builtinStringAppend},
+	{name: "apply", fn: builtinApply},
 
 	// Integer arithmetic.
 	{name: "+", fn: builtinAdd},
@@ -44,7 +51,7 @@ var defaultBuiltins = []builtinEntry{
 
 // SpecialForms returns the names of the core evaluator special forms.
 func SpecialForms() []string {
-	return []string{"quote", "if", "define", "lambda", "let"}
+	return []string{"quote", "if", "define", "lambda", "let", "and", "or"}
 }
 
 // BuiltinNames returns the sorted names of all primitives registered in DefaultEnv.
@@ -132,6 +139,50 @@ func builtinEq(args []Value) (Value, error) {
 		return nil, err
 	}
 	return Bool(Equal(args[0], args[1])), nil
+}
+
+func builtinNot(args []Value) (Value, error) {
+	if err := requireArity("not", args, 1); err != nil {
+		return nil, err
+	}
+	return Bool(!isTruthy(args[0])), nil
+}
+
+func builtinNullP(args []Value) (Value, error) {
+	if err := requireArity("null?", args, 1); err != nil {
+		return nil, err
+	}
+	switch v := args[0].(type) {
+	case Nil:
+		return Bool(true), nil
+	case List:
+		return Bool(len(v.Items) == 0), nil
+	default:
+		return Bool(false), nil
+	}
+}
+
+func builtinStringAppend(args []Value) (Value, error) {
+	var sb strings.Builder
+	for _, arg := range args {
+		s, ok := arg.(String)
+		if !ok {
+			return nil, evalErrorf("string-append expects string arguments, got %s", Format(arg))
+		}
+		sb.WriteString(string(s))
+	}
+	return String(sb.String()), nil
+}
+
+func builtinApply(args []Value) (Value, error) {
+	if err := requireArity("apply", args, 2); err != nil {
+		return nil, err
+	}
+	argList, err := requireList("apply", args[1])
+	if err != nil {
+		return nil, err
+	}
+	return Apply(args[0], argList.Items)
 }
 
 func builtinStringP(args []Value) (Value, error) {
