@@ -78,6 +78,9 @@ func main() {
 		case "help", "capabilities":
 			runCapabilities(os.Args[2:])
 			return
+		case "eval":
+			runEval(os.Args[2:])
+			return
 		}
 	}
 
@@ -129,6 +132,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  please                    Start standalone interactive TUI (default)\n")
 		fmt.Fprintf(os.Stderr, "  please help [options]     Show compiled capability map & CLI commands (--json, --policy)\n")
 		fmt.Fprintf(os.Stderr, "  please capabilities       Alias for 'please help'\n")
+		fmt.Fprintf(os.Stderr, "  please eval [expr|-f]     Evaluate or hash S-expressions using internal/lang\n")
 		fmt.Fprintf(os.Stderr, "  please serve [options]    Start the API & streaming engine daemon\n")
 		fmt.Fprintf(os.Stderr, "  please connect [url]      Connect TUI to a remote Please daemon\n")
 		fmt.Fprintf(os.Stderr, "  please acp [options]      Start Agent Client Protocol (ACP) stdio JSON-RPC server\n")

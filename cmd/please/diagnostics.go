@@ -510,6 +510,7 @@ func renderCapabilities(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "\nCLI Subcommands:\n")
 	fmt.Fprintf(stdout, "  please                    Start standalone interactive TUI\n")
 	fmt.Fprintf(stdout, "  please help [--json]      Show this compiled capability map\n")
+	fmt.Fprintf(stdout, "  please eval [expr|-f]     Evaluate or hash S-expressions using internal/lang\n")
 	fmt.Fprintf(stdout, "  please init               Scaffold workspace .please/ config & vault\n")
 	fmt.Fprintf(stdout, "  please serve              Start headless HTTP/TLS daemon\n")
 	fmt.Fprintf(stdout, "  please connect <url>      Connect TUI to remote daemon\n")

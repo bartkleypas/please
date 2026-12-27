@@ -31,6 +31,8 @@ var defaultBuiltins = []builtinEntry{
 
 	// Strings & higher-order dispatch.
 	{name: "string-append", fn: builtinStringAppend},
+	{name: "string-prefix?", fn: builtinStringPrefixP},
+	{name: "string-contains?", fn: builtinStringContainsP},
 	{name: "apply", fn: builtinApply},
 
 	// Numeric arithmetic (exact Int when all args are Int; Float promotion when any arg is Float).
@@ -174,6 +176,36 @@ func builtinStringAppend(args []Value) (Value, error) {
 		sb.WriteString(string(s))
 	}
 	return String(sb.String()), nil
+}
+
+func builtinStringPrefixP(args []Value) (Value, error) {
+	if err := requireArity("string-prefix?", args, 2); err != nil {
+		return nil, err
+	}
+	s, ok := args[0].(String)
+	if !ok {
+		return nil, evalErrorf("string-prefix? expects string as arg 1, got %s", Format(args[0]))
+	}
+	prefix, ok := args[1].(String)
+	if !ok {
+		return nil, evalErrorf("string-prefix? expects string as arg 2, got %s", Format(args[1]))
+	}
+	return Bool(strings.HasPrefix(string(s), string(prefix))), nil
+}
+
+func builtinStringContainsP(args []Value) (Value, error) {
+	if err := requireArity("string-contains?", args, 2); err != nil {
+		return nil, err
+	}
+	s, ok := args[0].(String)
+	if !ok {
+		return nil, evalErrorf("string-contains? expects string as arg 1, got %s", Format(args[0]))
+	}
+	substr, ok := args[1].(String)
+	if !ok {
+		return nil, evalErrorf("string-contains? expects string as arg 2, got %s", Format(args[1]))
+	}
+	return Bool(strings.Contains(string(s), string(substr))), nil
 }
 
 func builtinApply(args []Value) (Value, error) {

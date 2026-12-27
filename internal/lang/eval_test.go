@@ -443,6 +443,10 @@ func TestEvalLayer0PolishBuiltins(t *testing.T) {
 		{`(null? "")`, Bool(false)},
 		{`(string-append)`, String("")},
 		{`(string-append "hello" " " "please")`, String("hello please")},
+		{`(string-prefix? "go test ./..." "go test")`, Bool(true)},
+		{`(string-prefix? "git status" "go test")`, Bool(false)},
+		{`(string-contains? "decisions/026.md" "decisions/")`, Bool(true)},
+		{`(string-contains? "internal/lang/ast.go" "decisions/")`, Bool(false)},
 		{`(apply + '(1 2 3 4))`, Int(10)},
 		{`(apply (lambda (a b) (+ a (* b 10))) '(3 4))`, Int(43)},
 	}
