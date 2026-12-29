@@ -699,3 +699,95 @@ func TestSessionHarness_SubprocessRecursionGuard(t *testing.T) {
 		t.Errorf("unexpected assistant node: %+v", asstNode)
 	}
 }
+
+func TestSessionHarness_PreservesOutputOnToolError(t *testing.T) {
+	ws := t.TempDir()
+	store := &MockStorage{}
+	g := graph.NewGraph()
+	mgr := NewManager(g, store)
+	mgr.RegisterDefaultTools(ws)
+
+	step := 0
+	var modelObservedToolOutput string
+	mockProvider := &providers.MockLLMProvider{
+		StreamHandler: func(messages []domain.Message, specs []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
+			step++
+			if step == 1 {
+				return "", "", []domain.ToolCall{
+					{
+						ID:   "call_exec_fail_1",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "execute_command",
+							Arguments: json.RawMessage(`{"command":"cat nonexistent_file_for_stderr_test.txt"}`),
+						},
+					},
+				}, nil
+			}
+			for _, m := range messages {
+				if m.Role == domain.RoleTool && m.ToolCallID == "call_exec_fail_1" {
+					modelObservedToolOutput = m.Content
+				}
+			}
+			return "Saw the stderr output.", "", nil, nil
+		},
+	}
+
+	cfg := config.NewDefaultConfig()
+	cfg.Server.SandboxPolicy = string(domain.SandboxPolicyPermissive)
+	harness := NewSessionHarness(mgr, mockProvider, cfg)
+	harness.PermissionGate = func(ctx context.Context, sessionID string, call domain.ToolCall) (bool, error) {
+		return true, nil
+	}
+
+	eventCh := make(chan HarnessEvent, 32)
+	asstNode, err := harness.ExecuteTurn(context.Background(), TurnRequest{
+		SessionID: "stderr-test",
+		Message:   "Run a failing command",
+	}, eventCh)
+	close(eventCh)
+
+	if err != nil {
+		t.Fatalf("ExecuteTurn failed: %v", err)
+	}
+
+	// Model must receive both the error header and the captured stderr output
+	if !strings.Contains(modelObservedToolOutput, "Error: command failed: exit status") {
+		t.Errorf("expected error header in tool observation sent to model, got: %q", modelObservedToolOutput)
+	}
+	if !strings.Contains(modelObservedToolOutput, "nonexistent_file_for_stderr_test.txt") {
+		t.Errorf("expected stderr output to be preserved for model, got: %q", modelObservedToolOutput)
+	}
+
+	// Recorded observation Error must remain concise (not bloated with raw command output)
+	if len(asstNode.Observations) != 1 {
+		t.Fatalf("expected 1 observation, got %d", len(asstNode.Observations))
+	}
+	obs := asstNode.Observations[0]
+	if !strings.Contains(obs.Error, "command failed: exit status") {
+		t.Errorf("expected concise obs.Error, got: %q", obs.Error)
+	}
+	if strings.Contains(obs.Error, "nonexistent_file_for_stderr_test.txt") {
+		t.Errorf("expected obs.Error to stay concise without raw stderr body, got: %q", obs.Error)
+	}
+
+	// HarnessEventToolResult should reflect both ToolResult (with stderr) and concise ToolError
+	var sawToolResultEvent bool
+	for ev := range eventCh {
+		if ev.Kind == HarnessEventToolResult && ev.ToolCallID == "call_exec_fail_1" {
+			sawToolResultEvent = true
+			if !strings.Contains(ev.ToolResult, "nonexistent_file_for_stderr_test.txt") {
+				t.Errorf("expected stderr in HarnessEventToolResult.ToolResult, got: %q", ev.ToolResult)
+			}
+			if !strings.Contains(ev.ToolError, "command failed: exit status") {
+				t.Errorf("expected concise HarnessEventToolResult.ToolError, got: %q", ev.ToolError)
+			}
+		}
+	}
+	if !sawToolResultEvent {
+		t.Errorf("expected HarnessEventToolResult event for call_exec_fail_1")
+	}
+}

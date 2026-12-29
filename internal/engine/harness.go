@@ -636,7 +636,12 @@ func (h *SessionHarness) ExecuteTurn(ctx context.Context, req TurnRequest, event
 				result, execErr = h.Manager.ExecuteToolCallWithPolicy(toolCtx, policy, call)
 				if execErr != nil {
 					errStr = execErr.Error()
-					result = tools.FormatForModel(execErr)
+					formattedErr := tools.FormatForModel(execErr)
+					if strings.TrimSpace(result) != "" {
+						result = formattedErr + "\n\n" + result
+					} else {
+						result = formattedErr
+					}
 				}
 			}
 
