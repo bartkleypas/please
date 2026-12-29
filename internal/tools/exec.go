@@ -32,7 +32,7 @@ func ExecTools(workspaceDir string) []Tool {
 // Dangerous interpreters (python3, node), network utilities (ssh, curl, wget), and destructive builtins (rm) are excluded from this baseline.
 var DefaultAllowedCommands = []string{
 	"git", "go", "swift", "make", "cargo", "npm", "ls", "grep", "cat", "echo", "find", "pwd", "date", "mkdir",
-	"diff", "wc", "head", "tail", "touch",
+	"diff", "wc", "head", "tail", "touch", "blood",
 }
 
 const (
@@ -50,6 +50,7 @@ var CommandTimeoutTiers = map[string]time.Duration{
 	"swift": SlowCommandTimeout,
 	"make":  SlowCommandTimeout,
 	"cargo": SlowCommandTimeout,
+	"blood": SlowCommandTimeout,
 	"npm":   SlowCommandTimeout,
 }
 
