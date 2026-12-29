@@ -35,6 +35,61 @@ var DefaultAllowedCommands = []string{
 	"diff", "wc", "head", "tail", "touch",
 }
 
+const (
+	// DefaultCommandTimeout is the deadline for fast inspection and utility commands.
+	DefaultCommandTimeout = 30 * time.Second
+	// SlowCommandTimeout is the deadline for build, test, and toolchain commands.
+	SlowCommandTimeout = 180 * time.Second
+)
+
+// CommandTimeoutTiers maps allow-listed binaries to execution deadlines.
+// Binaries omitted from this map inherit DefaultCommandTimeout.
+var CommandTimeoutTiers = map[string]time.Duration{
+	"git":   SlowCommandTimeout,
+	"go":    SlowCommandTimeout,
+	"swift": SlowCommandTimeout,
+	"make":  SlowCommandTimeout,
+	"cargo": SlowCommandTimeout,
+	"npm":   SlowCommandTimeout,
+}
+
+// extractPipelineBinaries splits a compound shell command on pipeline separators
+// and returns the leading raw binary token of each non-empty segment.
+func extractPipelineBinaries(command string) []string {
+	normalized := strings.TrimSpace(command)
+	normalized = strings.ReplaceAll(normalized, "&&", "\n")
+	normalized = strings.ReplaceAll(normalized, "||", "\n")
+	normalized = strings.ReplaceAll(normalized, ";", "\n")
+	normalized = strings.ReplaceAll(normalized, "|", "\n")
+
+	var binaries []string
+	for _, segment := range strings.Split(normalized, "\n") {
+		seg := strings.TrimSpace(segment)
+		if seg == "" {
+			continue
+		}
+		parts := strings.Fields(seg)
+		if len(parts) == 0 {
+			continue
+		}
+		binaries = append(binaries, parts[0])
+	}
+	return binaries
+}
+
+// ResolveCommandTimeout returns the execution deadline for command based on the
+// slowest binary tier present in its pipeline, defaulting to DefaultCommandTimeout.
+func ResolveCommandTimeout(command string) time.Duration {
+	timeout := DefaultCommandTimeout
+	for _, rawBinary := range extractPipelineBinaries(command) {
+		binary := filepath.Base(rawBinary)
+		if tier, ok := CommandTimeoutTiers[binary]; ok && tier > timeout {
+			timeout = tier
+		}
+	}
+	return timeout
+}
+
 // sanitizeEnvironment strips sensitive API keys, encryption secrets, and auth tokens from subprocess environments.
 func sanitizeEnvironment() []string {
 	env := os.Environ()
@@ -105,27 +160,8 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 		)
 	}
 
-	// 2. Split pipeline on shell separators: &&, ||, ;, |, and newlines
-	normalized := trimmed
-	normalized = strings.ReplaceAll(normalized, "&&", "\n")
-	normalized = strings.ReplaceAll(normalized, "||", "\n")
-	normalized = strings.ReplaceAll(normalized, ";", "\n")
-	normalized = strings.ReplaceAll(normalized, "|", "\n")
-
-	lines := strings.Split(normalized, "\n")
-	for _, segment := range lines {
-		seg := strings.TrimSpace(segment)
-		if seg == "" {
-			continue
-		}
-
-		parts := strings.Fields(seg)
-		if len(parts) == 0 {
-			continue
-		}
-
-		rawBinary := parts[0]
-
+	// 2. Validate every binary across pipeline separators: &&, ||, ;, |, and newlines
+	for _, rawBinary := range extractPipelineBinaries(trimmed) {
 		// Disallow sudo explicitly
 		if rawBinary == "sudo" {
 			return NewRejectionError(
@@ -148,6 +184,14 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 		}
 
 		if !allowed {
+			if binary == "cd" {
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					"security error: shell builtin 'cd' is not allowed in execute_command",
+					"Use the optional 'cwd' parameter on execute_command (relative to the workspace root) instead of chaining 'cd ... && ...'.",
+					"execute_command", "list_directory",
+				)
+			}
 			if binary == "please" || binary == "please-acp" {
 				return NewRejectionError(
 					"COMMAND_NOT_ALLOWED",
@@ -192,6 +236,10 @@ func ExecuteCommandTool(workspaceDir string, allowedList ...[]string) Tool {
 					"type":        "string",
 					"description": "The shell command to execute",
 				},
+				"cwd": map[string]interface{}{
+					"type":        "string",
+					"description": "Optional working directory relative to the workspace root (use this instead of 'cd')",
+				},
 			},
 			"required": []string{"command"},
 		},
@@ -205,15 +253,55 @@ func ExecuteCommandTool(workspaceDir string, allowedList ...[]string) Tool {
 				return "", err
 			}
 
-			execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-
-			cmd := exec.CommandContext(execCtx, "bash", "-c", command)
 			absRoot, err := filepath.Abs(ws)
 			if err != nil {
 				absRoot, _ = filepath.Abs(".")
 			}
-			cmd.Dir = absRoot
+
+			workDir := absRoot
+			if rawCwd, ok := args["cwd"]; ok && rawCwd != nil {
+				cwdStr, ok := rawCwd.(string)
+				if !ok {
+					return "", NewRejectionError(
+						"INVALID_ARGS",
+						"invalid 'cwd' argument: expected string",
+						"Provide 'cwd' as a directory path string relative to the workspace root, or omit it to run in the workspace root.",
+						"execute_command", "list_directory",
+					)
+				}
+				cwdStr = strings.TrimSpace(cwdStr)
+				if cwdStr != "" {
+					safeCwd, err := ValidateSafePath(ws, cwdStr)
+					if err != nil {
+						return "", err
+					}
+					info, statErr := os.Stat(safeCwd)
+					if statErr != nil {
+						return "", NewRejectionError(
+							"INVALID_CWD",
+							fmt.Sprintf("working directory '%s' does not exist: %v", cwdStr, statErr),
+							"Use 'list_directory' to inspect valid workspace directories before setting 'cwd'.",
+							"list_directory", "execute_command",
+						)
+					}
+					if !info.IsDir() {
+						return "", NewRejectionError(
+							"INVALID_CWD",
+							fmt.Sprintf("working directory '%s' is not a directory", cwdStr),
+							"Pass a directory path (not a file path) to 'cwd', or omit 'cwd' to run in the workspace root.",
+							"list_directory", "execute_command",
+						)
+					}
+					workDir = safeCwd
+				}
+			}
+
+			timeout := ResolveCommandTimeout(command)
+			execCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+
+			cmd := exec.CommandContext(execCtx, "bash", "-c", command)
+			cmd.Dir = workDir
 
 			currentDepth := 0
 			if rawDepth := strings.TrimSpace(os.Getenv(EnvHarnessDepth)); rawDepth != "" {
@@ -230,7 +318,7 @@ func ExecuteCommandTool(workspaceDir string, allowedList ...[]string) Tool {
 			}
 
 			cmd.Env = append(sanitizeEnvironment(),
-				"PWD="+absRoot,
+				"PWD="+workDir,
 				fmt.Sprintf("%s=%d", EnvHarnessDepth, currentDepth+1),
 				fmt.Sprintf("%s=%s", EnvParentSession, parentSession),
 			)
@@ -244,7 +332,7 @@ func ExecuteCommandTool(workspaceDir string, allowedList ...[]string) Tool {
 
 			if err != nil {
 				if execCtx.Err() == context.DeadlineExceeded {
-					return string(output), fmt.Errorf("command execution timed out after 30s")
+					return string(output), fmt.Errorf("command execution timed out after %ds", int(timeout.Seconds()))
 				}
 				return string(output), fmt.Errorf("command failed: %w", err)
 			}

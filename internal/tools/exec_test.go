@@ -2,8 +2,12 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAndValidatePipeline(t *testing.T) {
@@ -170,5 +174,147 @@ func TestExecuteCommandTool_RecursionSentinels(t *testing.T) {
 	}
 	if !strings.Contains(out2, "DEPTH=2") {
 		t.Errorf("expected DEPTH=2 when parent depth was 1, got: %q", out2)
+	}
+}
+
+func TestResolveCommandTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		want    time.Duration
+	}{
+		{
+			name:    "fast inspection command",
+			command: "ls -la",
+			want:    DefaultCommandTimeout,
+		},
+		{
+			name:    "fast piped commands",
+			command: "cat main.go | grep func | wc -l",
+			want:    DefaultCommandTimeout,
+		},
+		{
+			name:    "slow build command",
+			command: "go test ./...",
+			want:    SlowCommandTimeout,
+		},
+		{
+			name:    "slow cargo command",
+			command: "cargo check --all-targets",
+			want:    SlowCommandTimeout,
+		},
+		{
+			name:    "mixed pipeline resolves slowest tier",
+			command: "echo building && go test ./... | tail -n 20",
+			want:    SlowCommandTimeout,
+		},
+		{
+			name:    "full path slow binary",
+			command: "/usr/local/bin/make build",
+			want:    SlowCommandTimeout,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ResolveCommandTimeout(tt.command)
+			if got != tt.want {
+				t.Errorf("ResolveCommandTimeout(%q) = %v, want %v", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseAndValidatePipeline_CDRejectionHint(t *testing.T) {
+	err := ParseAndValidatePipeline("cd sub && ls", DefaultAllowedCommands)
+	if err == nil {
+		t.Fatal("expected error for 'cd', got nil")
+	}
+	var rej *RejectionError
+	if !errors.As(err, &rej) {
+		t.Fatalf("expected *RejectionError, got %T: %v", err, err)
+	}
+	if rej.Code != "COMMAND_NOT_ALLOWED" {
+		t.Errorf("expected code COMMAND_NOT_ALLOWED, got %q", rej.Code)
+	}
+	if !strings.Contains(rej.Hint, "cwd") {
+		t.Errorf("expected hint to recommend 'cwd' parameter, got: %q", rej.Hint)
+	}
+}
+
+func TestExecuteCommandTool_Cwd(t *testing.T) {
+	wsDir := t.TempDir()
+	subDir := filepath.Join(wsDir, "examples", "app")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatalf("failed to create subdir: %v", err)
+	}
+	filePath := filepath.Join(wsDir, "file.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0644); err != nil {
+		t.Fatalf("failed to create file: %v", err)
+	}
+	pleaseDir := filepath.Join(wsDir, ".please")
+	if err := os.MkdirAll(pleaseDir, 0755); err != nil {
+		t.Fatalf("failed to create .please dir: %v", err)
+	}
+
+	tool := ExecuteCommandTool(wsDir)
+	ctx := context.Background()
+
+	// 1. Valid workspace-relative cwd
+	out, err := tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     "examples/app",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error with valid cwd: %v", err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), filepath.Join("examples", "app")) {
+		t.Errorf("expected pwd inside examples/app, got: %q", out)
+	}
+
+	// 2. Escape outside workspace rejected
+	_, err = tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     "../../etc",
+	})
+	var rej *RejectionError
+	if !errors.As(err, &rej) || rej.Code != "PATH_OUTSIDE_WORKSPACE" {
+		t.Errorf("expected PATH_OUTSIDE_WORKSPACE for escape cwd, got: %v", err)
+	}
+
+	// 3. Quarantined .please directory rejected
+	_, err = tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     ".please",
+	})
+	if !errors.As(err, &rej) || rej.Code != "PATH_QUARANTINED" {
+		t.Errorf("expected PATH_QUARANTINED for .please cwd, got: %v", err)
+	}
+
+	// 4. Non-existent directory rejected
+	_, err = tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     "does/not/exist",
+	})
+	if !errors.As(err, &rej) || rej.Code != "INVALID_CWD" {
+		t.Errorf("expected INVALID_CWD for missing dir, got: %v", err)
+	}
+
+	// 5. File path instead of directory rejected
+	_, err = tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     "file.txt",
+	})
+	if !errors.As(err, &rej) || rej.Code != "INVALID_CWD" {
+		t.Errorf("expected INVALID_CWD for file path, got: %v", err)
+	}
+
+	// 6. Non-string cwd rejected
+	_, err = tool.Function(ctx, map[string]interface{}{
+		"command": "pwd",
+		"cwd":     123,
+	})
+	if !errors.As(err, &rej) || rej.Code != "INVALID_ARGS" {
+		t.Errorf("expected INVALID_ARGS for non-string cwd, got: %v", err)
 	}
 }
