@@ -23,6 +23,9 @@ func (m *Manager) RegisterDefaultTools(workspaceDir ...string) {
 	m.Registry.RegisterObservationStore(obsStore, func(receiptID string) (string, error) {
 		return m.lookupLegacyObservation(receiptID)
 	})
+	if pe, err := tools.DiscoverWorkspacePolicy(ws); err == nil && pe != nil {
+		m.Registry.SetPolicyEngine(pe)
+	}
 	m.RegisterDelegation(NewSubagentOrchestrator(m, nil, nil))
 }
 

@@ -24,6 +24,7 @@ type TurnProvenance struct {
 	Provider         string         `json:"provider,omitempty"`
 	Model            string         `json:"model,omitempty"`
 	SandboxPolicy    string         `json:"sandbox_policy"`
+	PolicyHash       string         `json:"policy_hash,omitempty"`
 	ContextShaper    string         `json:"context_shaper"`
 	PolicyParams     map[string]any `json:"policy_params,omitempty"`
 	Temperature      *float64       `json:"temperature,omitempty"`
@@ -158,6 +159,10 @@ func BuildTurnProvenance(
 		}
 		if mgr.NumCtx > 0 {
 			prov.PolicyParams["num_ctx"] = mgr.NumCtx
+		}
+		if mgr.Registry != nil && mgr.Registry.PolicyEngine != nil {
+			prov.PolicyHash = mgr.Registry.PolicyEngine.Hash
+			prov.PolicyParams["policy_hash"] = prov.PolicyHash
 		}
 	}
 

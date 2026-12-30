@@ -228,12 +228,21 @@ func TestSessionHarness_RunwayWrapUp(t *testing.T) {
 	})
 
 	callStep := 0
+	sawYellowBumper := false
+	yellowEvaporatedOnFinal := true
+	sawRedBumper := false
 	sawToolsOnFinalStep := false
 	mockProvider := &providers.MockLLMProvider{
-		StreamHandler: func(messages []domain.Message, tools []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
+		StreamHandler: func(messages []domain.Message, toolSpecs []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
 			callStep++
+			if callStep == 2 {
+				for _, m := range messages {
+					if strings.Contains(m.Content, "[HARNESS RUNWAY: 1 tool step(s) remaining") {
+						sawYellowBumper = true
+					}
+				}
+			}
 			if callStep < 3 {
-				// Steps 1 & 2: request infinite_tool
 				return "", "", []domain.ToolCall{
 					{
 						ID:   fmt.Sprintf("call_%d", callStep),
@@ -249,9 +258,18 @@ func TestSessionHarness_RunwayWrapUp(t *testing.T) {
 				}, nil
 			}
 
-			// Step 3 (maxDepth - 1): tools should be suppressed by runway wrap-up
-			if len(tools) > 0 {
+			// Step 3 (maxDepth - 1): Option A keeps toolSpecs intact for KV-cache reuse,
+			// evaporates the yellow bumper, and injects the Red final-step bumper.
+			if len(toolSpecs) > 0 {
 				sawToolsOnFinalStep = true
+			}
+			for _, m := range messages {
+				if strings.Contains(m.Content, "[HARNESS RUNWAY:") {
+					yellowEvaporatedOnFinal = false
+				}
+				if strings.Contains(m.Content, "[HARNESS RUNWAY FINAL STEP:") {
+					sawRedBumper = true
+				}
 			}
 			return "Synthesizing final summary after reaching runway limit", "", nil, nil
 		},
@@ -263,7 +281,7 @@ func TestSessionHarness_RunwayWrapUp(t *testing.T) {
 	req := TurnRequest{
 		SessionID:    "runway-test",
 		Message:      "Execute until runway ends",
-		MaxToolDepth: 3, // Set runway to 3 steps
+		MaxToolDepth: 3,
 	}
 
 	asstNode, err := harness.ExecuteTurn(context.Background(), req, nil)
@@ -271,12 +289,210 @@ func TestSessionHarness_RunwayWrapUp(t *testing.T) {
 		t.Fatalf("ExecuteTurn failed: %v", err)
 	}
 
-	if sawToolsOnFinalStep {
-		t.Errorf("expected tools to be suppressed on final step (depth == maxDepth - 1)")
+	if !sawYellowBumper {
+		t.Errorf("expected yellow runway bumper on step 2 (remaining == 1)")
 	}
-
+	if !yellowEvaporatedOnFinal {
+		t.Errorf("expected yellow runway bumper to evaporate before final step")
+	}
+	if !sawRedBumper {
+		t.Errorf("expected red runway final-step bumper on step 3 (depth == maxDepth - 1)")
+	}
+	if !sawToolsOnFinalStep {
+		t.Errorf("Option A: expected toolSpecs to remain intact on Red step for KV-cache prefix reuse")
+	}
 	if !strings.Contains(asstNode.Content, "Synthesizing final summary") {
 		t.Errorf("expected assistant to conclude with summary, got: %q", asstNode.Content)
+	}
+	prov, ok := ParseTurnProvenance(asstNode)
+	if !ok {
+		t.Fatalf("expected TurnProvenance stamped on capped turn")
+	}
+	if capped, _ := prov.PolicyParams["runway_capped"].(bool); !capped {
+		t.Errorf("expected provenance policy_params.runway_capped=true, got %+v", prov.PolicyParams)
+	}
+}
+
+func TestSessionHarness_RunwayWrapUp_ForcedRecoveryWhenModelIgnoresBumper(t *testing.T) {
+	storage := &MockStorage{}
+	graph := graph.NewGraph()
+	mgr := NewManager(graph, storage)
+
+	execCount := 0
+	mgr.Registry = tools.NewToolRegistry()
+	mgr.Registry.Register(tools.Tool{
+		Name: "read_chunk",
+		Function: func(ctx context.Context, args map[string]interface{}) (string, error) {
+			execCount++
+			return "chunk 1 contents", nil
+		},
+	})
+
+	callStep := 0
+	step2SawRedAndTools := false
+	step3SawRecovery := false
+	step3SpecsNil := false
+	mockProvider := &providers.MockLLMProvider{
+		StreamHandler: func(messages []domain.Message, toolSpecs []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
+			callStep++
+			switch callStep {
+			case 1:
+				return "", "", []domain.ToolCall{
+					{
+						ID:   "call_chunk_1",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "read_chunk",
+							Arguments: json.RawMessage(`{"offset":1}`),
+						},
+					},
+				}, nil
+			case 2:
+				// Red step: ignore the bumper and emit another tool call with empty content (repro of 01a2c811)
+				hasRed := false
+				for _, m := range messages {
+					if strings.Contains(m.Content, "[HARNESS RUNWAY FINAL STEP:") {
+						hasRed = true
+					}
+				}
+				step2SawRedAndTools = hasRed && len(toolSpecs) > 0
+				return "", "", []domain.ToolCall{
+					{
+						ID:   "call_chunk_2",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "read_chunk",
+							Arguments: json.RawMessage(`{"offset":151}`),
+						},
+					},
+				}, nil
+			default:
+				// Forced recovery pass: toolSpecs must be nil and RUNWAY_EXHAUSTED must be in observations
+				step3SpecsNil = len(toolSpecs) == 0
+				for _, m := range messages {
+					if m.Role == domain.RoleTool && strings.Contains(m.Content, "RUNWAY_EXHAUSTED") {
+						step3SawRecovery = true
+					}
+				}
+				return "Recovered summary of chunk 1; chunk 2 remains.", "", nil, nil
+			}
+		},
+	}
+
+	cfg := config.NewDefaultConfig()
+	harness := NewSessionHarness(mgr, mockProvider, cfg)
+
+	asstNode, err := harness.ExecuteTurn(context.Background(), TurnRequest{
+		SessionID:    "runway-recovery-test",
+		Message:      "Keep reading chunks",
+		MaxToolDepth: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTurn failed: %v", err)
+	}
+
+	if execCount != 1 {
+		t.Errorf("expected read_chunk to execute exactly once (closed Red step must refuse execution), got %d", execCount)
+	}
+	if !step2SawRedAndTools {
+		t.Errorf("expected step 2 to receive both Red bumper and intact toolSpecs")
+	}
+	if !step3SpecsNil {
+		t.Errorf("expected forced recovery pass to drop toolSpecs to nil")
+	}
+	if !step3SawRecovery {
+		t.Errorf("expected forced recovery pass to see RUNWAY_EXHAUSTED rejection observation")
+	}
+	if !strings.Contains(asstNode.Content, "Recovered summary of chunk 1") {
+		t.Errorf("expected non-empty recovered synthesis content, got: %q", asstNode.Content)
+	}
+	prov, ok := ParseTurnProvenance(asstNode)
+	if !ok {
+		t.Fatalf("expected TurnProvenance stamped after forced recovery")
+	}
+	if capped, _ := prov.PolicyParams["runway_capped"].(bool); !capped {
+		t.Errorf("expected provenance policy_params.runway_capped=true, got %+v", prov.PolicyParams)
+	}
+}
+
+func TestSessionHarness_ContextFillRunwayWrapUp(t *testing.T) {
+	storage := &MockStorage{}
+	graph := graph.NewGraph()
+	mgr := NewManager(graph, storage)
+	mgr.NumCtx = 200 // small budget so a large observation triggers fillRatio >= 0.85
+
+	mgr.Registry = tools.NewToolRegistry()
+	mgr.Registry.Register(tools.Tool{
+		Name: "big_read",
+		Function: func(ctx context.Context, args map[string]interface{}) (string, error) {
+			return strings.Repeat("theorem proof payload ", 50), nil
+		},
+	})
+
+	callStep := 0
+	sawCtxFillRed := false
+	sawToolsIntact := false
+	mockProvider := &providers.MockLLMProvider{
+		StreamHandler: func(messages []domain.Message, toolSpecs []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
+			callStep++
+			if callStep == 1 {
+				return "", "", []domain.ToolCall{
+					{
+						ID:   "call_big_1",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "big_read",
+							Arguments: json.RawMessage(`{"file":"paper.tex"}`),
+						},
+					},
+				}, nil
+			}
+			for _, m := range messages {
+				if strings.Contains(m.Content, "[HARNESS RUNWAY FINAL STEP:") && strings.Contains(m.Content, "context fill reached") {
+					sawCtxFillRed = true
+				}
+			}
+			sawToolsIntact = len(toolSpecs) > 0
+			return "Synthesizing before context overflow.", "", nil, nil
+		},
+	}
+
+	cfg := config.NewDefaultConfig()
+	harness := NewSessionHarness(mgr, mockProvider, cfg)
+
+	asstNode, err := harness.ExecuteTurn(context.Background(), TurnRequest{
+		SessionID:    "ctx-fill-runway",
+		Message:      "Read paper.tex",
+		MaxToolDepth: 10,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTurn failed: %v", err)
+	}
+
+	if !sawCtxFillRed {
+		t.Errorf("expected context fill Red bumper on depth 1")
+	}
+	if !sawToolsIntact {
+		t.Errorf("Option A: expected toolSpecs to remain intact on context-fill Red step")
+	}
+	if !strings.Contains(asstNode.Content, "Synthesizing before context overflow") {
+		t.Errorf("unexpected assistant content: %q", asstNode.Content)
+	}
+	prov, ok := ParseTurnProvenance(asstNode)
+	if !ok {
+		t.Fatalf("expected TurnProvenance stamped on context-fill capped turn")
+	}
+	if capped, _ := prov.PolicyParams["runway_capped"].(bool); !capped {
+		t.Errorf("expected provenance policy_params.runway_capped=true, got %+v", prov.PolicyParams)
 	}
 }
 

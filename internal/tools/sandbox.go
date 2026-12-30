@@ -21,6 +21,7 @@ var SensitivePathPatterns = []string{
 	".gnupg",
 	"vault.db",
 	"config.json",
+	"policy.sexp",
 }
 
 // isQuarantinedPath checks if a path matches quarantined credential or conversation database patterns.
@@ -140,11 +141,11 @@ func quarantinedPathRejection(path, matched string, resolved bool) *RejectionErr
 	}
 	msg := fmt.Sprintf("security error: path '%s' %s quarantined sensitive pattern '%s'", path, verb, matched)
 	switch matched {
-	case ".please", "vault.db", "config.json":
+	case ".please", "vault.db", "config.json", "policy.sexp":
 		return NewRejectionError(
 			"PATH_QUARANTINED",
 			msg,
-			"Harness runtime state (.please/, vault.db, config.json) is quarantined (ADR 011/023). Use native tools ('help', 'memory_recall', 'inspect_receipt') instead of reading runtime files directly.",
+			"Harness runtime state (.please/, vault.db, config.json, policy.sexp) is quarantined (ADR 011/023). Use native tools ('help', 'memory_recall', 'inspect_receipt') instead of reading runtime files directly.",
 			"help", "memory_recall", "inspect_receipt",
 		)
 	default:

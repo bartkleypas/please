@@ -20,9 +20,26 @@ type Tool struct {
 	Interactive bool `json:"interactive"` // If true, requires user approval before execution
 }
 
-// ToolRegistry maintains a collection of available tools.
+// ToolRegistry maintains a collection of available tools and an optional compiled policy.sexp predicate.
 type ToolRegistry struct {
-	Tools map[string]Tool
+	Tools        map[string]Tool
+	PolicyEngine *PolicyEngine
+}
+
+// SetPolicyEngine attaches a compiled workspace PolicyEngine to the registry.
+func (r *ToolRegistry) SetPolicyEngine(pe *PolicyEngine) {
+	if r == nil {
+		return
+	}
+	r.PolicyEngine = pe
+}
+
+// GetPolicyEngine returns the attached PolicyEngine, or nil if none is loaded.
+func (r *ToolRegistry) GetPolicyEngine() *PolicyEngine {
+	if r == nil {
+		return nil
+	}
+	return r.PolicyEngine
 }
 
 // NewToolRegistry creates a new empty registry.
@@ -190,6 +207,22 @@ func (r *ToolRegistry) DispatchWithPolicy(ctx context.Context, policy string, na
 			fmt.Sprintf("Tool %q is disabled under %q policy. Call 'help' to view allowed capabilities, or use one of: %s.", name, pol, strings.Join(alts, ", ")),
 			alts...,
 		)
+	}
+	// Layer B: optional workspace .please/policy.sexp predicate (runs above the Go security floor)
+	if r.PolicyEngine != nil {
+		verdict, _ := r.PolicyEngine.Evaluate(ctx, name, tool.Category, rawArgs)
+		if verdict.Decision == DecisionDeny {
+			hint := verdict.Hint
+			if strings.TrimSpace(hint) == "" {
+				hint = fmt.Sprintf("Tool %q call was denied by workspace .please/policy.sexp. Call 'help' to review permitted tools or adjust your arguments.", name)
+			}
+			return "", NewRejectionError(
+				"POLICY_SCRIPT_DENIED",
+				fmt.Sprintf("security error: tool %q denied by workspace policy.sexp", name),
+				hint,
+				"help",
+			)
+		}
 	}
 	return r.Dispatch(ctx, name, rawArgs)
 }

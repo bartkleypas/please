@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bartkleypas/please/internal/config"
 	"github.com/bartkleypas/please/internal/domain"
 	"github.com/bartkleypas/please/internal/graph"
 	"github.com/bartkleypas/please/internal/providers"
+	"github.com/bartkleypas/please/internal/tools"
 )
 
 // TestSessionHarness_ProvenanceStampingAndPrefixHashes verifies ADR-0004 provenance stamping
@@ -133,5 +135,141 @@ func TestSessionHarness_ProvenanceStampingAndPrefixHashes(t *testing.T) {
 	}
 	if prov2.PromptHash == prov1.PromptHash {
 		t.Errorf("expected distinct PromptHash across distinct turns, both were %s", prov2.PromptHash)
+	}
+}
+
+func TestSessionHarness_PolicyEngineIntegrationAndPolicyHash(t *testing.T) {
+	ws := t.TempDir()
+	pleaseDir := filepath.Join(ws, ".please")
+	if err := os.MkdirAll(pleaseDir, 0755); err != nil {
+		t.Fatalf("mkdir .please: %v", err)
+	}
+	policySrc := `
+		(define (allow? tool category path command)
+			(if (and (eq? tool "write_file") (eq? path "auto.txt"))
+				'allow
+				(if (and (eq? tool "write_file") (string-prefix? path "decisions/"))
+					(list 'deny "ADRs in decisions/ are frozen.")
+					'ask)))
+	`
+	if err := os.WriteFile(filepath.Join(pleaseDir, "policy.sexp"), []byte(policySrc), 0644); err != nil {
+		t.Fatalf("write policy.sexp: %v", err)
+	}
+
+	store := &MockStorage{}
+	g := graph.NewGraph()
+	mgr := NewManager(g, store)
+	mgr.WorkspaceDir = ws
+	mgr.RegisterDefaultTools(ws)
+
+	if mgr.Registry.PolicyEngine == nil {
+		t.Fatalf("expected RegisterDefaultTools to auto-discover .please/policy.sexp")
+	}
+	wantHash := mgr.Registry.PolicyEngine.Hash
+
+	_, _ = mgr.CreateNode("", domain.RoleSystem, "Policy test system prompt.", false)
+
+	cfg := config.NewDefaultConfig()
+	cfg.Server.SandboxPolicy = string(domain.SandboxPolicyStandard)
+	mgr.ApplyConfig(cfg)
+
+	step := 0
+	var observations []string
+	mockProvider := &providers.MockLLMProvider{
+		StreamHandler: func(messages []domain.Message, specs []domain.ToolSpec) (string, string, []domain.ToolCall, error) {
+			step++
+			if step == 1 {
+				return "", "", []domain.ToolCall{
+					{
+						ID:   "call_allow",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "write_file",
+							Arguments: json.RawMessage(`{"path":"auto.txt","content":"ok"}`),
+						},
+					},
+					{
+						ID:   "call_deny",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "write_file",
+							Arguments: json.RawMessage(`{"path":"decisions/001.md","content":"nope"}`),
+						},
+					},
+					{
+						ID:   "call_ask",
+						Type: "function",
+						Function: struct {
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+						}{
+							Name:      "write_file",
+							Arguments: json.RawMessage(`{"path":"ask.txt","content":"maybe"}`),
+						},
+					},
+				}, nil
+			}
+			for _, m := range messages {
+				if m.Role == domain.RoleTool {
+					observations = append(observations, m.Content)
+				}
+			}
+			return "Policy turn completed.", "", nil, nil
+		},
+	}
+
+	harness := NewSessionHarness(mgr, mockProvider, cfg)
+	var gatedPaths []string
+	harness.PermissionGate = func(ctx context.Context, sessionID string, call domain.ToolCall) (bool, error) {
+		var args map[string]string
+		_ = json.Unmarshal(call.Function.Arguments, &args)
+		gatedPaths = append(gatedPaths, args["path"])
+		return true, nil
+	}
+
+	asst, err := harness.ExecuteTurn(context.Background(), TurnRequest{
+		SessionID: "policy-test",
+		Message:   "Test allow, deny, and ask",
+	}, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTurn failed: %v", err)
+	}
+
+	// Only ask.txt should have triggered PermissionGate (auto.txt allowed, decisions/001.md denied)
+	if len(gatedPaths) != 1 || gatedPaths[0] != "ask.txt" {
+		t.Errorf("expected PermissionGate only for [ask.txt], got %v", gatedPaths)
+	}
+
+	// decisions/001.md must NOT exist and observation must carry POLICY_SCRIPT_DENIED + custom hint
+	if _, statErr := os.Stat(filepath.Join(ws, "decisions", "001.md")); !os.IsNotExist(statErr) {
+		t.Errorf("decisions/001.md should not have been created")
+	}
+	foundDenyEnv := false
+	for _, obs := range observations {
+		var env tools.RejectionEnvelope
+		if json.Unmarshal([]byte(obs), &env) == nil && env.Error.Code == "POLICY_SCRIPT_DENIED" && strings.Contains(env.Error.Hint, "ADRs in decisions/ are frozen.") {
+			foundDenyEnv = true
+		}
+	}
+	if !foundDenyEnv {
+		t.Errorf("expected POLICY_SCRIPT_DENIED envelope with custom hint in observations, got: %v", observations)
+	}
+
+	// TurnProvenance must stamp matching policy_hash
+	prov, ok := ParseTurnProvenance(asst)
+	if !ok {
+		t.Fatalf("expected TurnProvenance stamped on assistant node")
+	}
+	if prov.PolicyHash != wantHash {
+		t.Errorf("expected provenance PolicyHash=%s, got %q", wantHash, prov.PolicyHash)
+	}
+	if gotParam, _ := prov.PolicyParams["policy_hash"].(string); gotParam != wantHash {
+		t.Errorf("expected policy_params.policy_hash=%s, got %q", wantHash, gotParam)
 	}
 }

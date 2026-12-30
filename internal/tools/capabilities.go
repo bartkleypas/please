@@ -24,6 +24,7 @@ type CapabilityTool struct {
 type CapabilityMap struct {
 	Tool                 string           `json:"tool"`
 	Policy               string           `json:"policy"`
+	PolicyHash           string           `json:"policy_hash,omitempty"`
 	CategoryFilter       string           `json:"category_filter,omitempty"`
 	Summary              string           `json:"summary"`
 	ToolCount            int              `json:"tool_count"`
@@ -93,9 +94,15 @@ func BuildCapabilityMap(reg *ToolRegistry, policy string, allowedShell []string,
 	summary := capabilitySummaryForPolicy(pol)
 	nextHint := capabilityNextHintForPolicy(pol, catFilter)
 
+	policyHash := ""
+	if reg != nil && reg.PolicyEngine != nil {
+		policyHash = reg.PolicyEngine.Hash
+	}
+
 	return CapabilityMap{
 		Tool:                 "please",
 		Policy:               pol,
+		PolicyHash:           policyHash,
 		CategoryFilter:       catFilter,
 		Summary:              summary,
 		ToolCount:            len(capTools),
