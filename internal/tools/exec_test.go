@@ -318,3 +318,104 @@ func TestExecuteCommandTool_Cwd(t *testing.T) {
 		t.Errorf("expected INVALID_ARGS for non-string cwd, got: %v", err)
 	}
 }
+
+func TestParseAndValidatePipeline_QuoteAwareAndEnvPrefixes(t *testing.T) {
+	allowedCmds := []string{
+		`grep -E "foo|bar" main.go`,
+		`grep 'a; b && c || d' main.go`,
+		`grep "test \"\"" main.go`,
+		`echo "hello | world" | wc -l`,
+		`CGO_ENABLED=0 go test ./...`,
+		`HOME=/tmp/vault-smoke blood run main.blood`,
+	}
+	for _, cmd := range allowedCmds {
+		if err := ParseAndValidatePipeline(cmd, DefaultAllowedCommands); err != nil {
+			t.Errorf("expected allowed command %q to pass validation, got: %v", cmd, err)
+		}
+	}
+
+	// Timeout resolution must look past inline VAR=val prefixes
+	if got := ResolveCommandTimeout(`CGO_ENABLED=0 go test ./...`); got != SlowCommandTimeout {
+		t.Errorf("expected SlowCommandTimeout for CGO_ENABLED=0 go test, got %v", got)
+	}
+	if got := ResolveCommandTimeout(`grep -E "go|git" main.go`); got != DefaultCommandTimeout {
+		t.Errorf("expected DefaultCommandTimeout for quoted grep pattern, got %v", got)
+	}
+
+	// Real pipe to blocked binary must still fail
+	if err := ParseAndValidatePipeline(`echo "hello" | python3 -c "print(1)"`, DefaultAllowedCommands); err == nil {
+		t.Errorf("expected real pipe to python3 to be rejected")
+	} else {
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.Code != "COMMAND_NOT_ALLOWED" {
+			t.Errorf("expected COMMAND_NOT_ALLOWED, got: %v", err)
+		}
+	}
+
+	// Unclosed quote rejected cleanly with hint
+	if err := ParseAndValidatePipeline(`grep "foo main.go`, DefaultAllowedCommands); err == nil {
+		t.Errorf("expected unclosed quote to be rejected")
+	} else {
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.Code != "UNCLOSED_QUOTE" || strings.TrimSpace(rej.Hint) == "" {
+			t.Errorf("expected UNCLOSED_QUOTE with hint, got: %v", err)
+		}
+	}
+
+	// Env prefix cannot smuggle blocked binary
+	if err := ParseAndValidatePipeline(`FOO=bar python3 -c 'print(1)'`, DefaultAllowedCommands); err == nil {
+		t.Errorf("expected env-prefixed python3 to be rejected")
+	}
+
+	// Env assignment without command rejected
+	if err := ParseAndValidatePipeline(`FOO=bar`, DefaultAllowedCommands); err == nil {
+		t.Errorf("expected env-only command to be rejected")
+	} else {
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.Code != "EMPTY_COMMAND" {
+			t.Errorf("expected EMPTY_COMMAND for env-only segment, got: %v", err)
+		}
+	}
+
+	// Dangerous env overrides blocked with ENV_VAR_PROHIBITED
+	blockedEnvCmds := []string{
+		`PATH=/tmp go test ./...`,
+		`LD_PRELOAD=/tmp/x.so ls`,
+		`DYLD_INSERT_LIBRARIES=/tmp/x.dylib ls`,
+		`PLEASE_HARNESS_DEPTH=0 ls`,
+		`BASH_ENV=/tmp/x ls`,
+		`GIT_SSH_COMMAND=evil git status`,
+	}
+	for _, cmd := range blockedEnvCmds {
+		err := ParseAndValidatePipeline(cmd, DefaultAllowedCommands)
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.Code != "ENV_VAR_PROHIBITED" || strings.TrimSpace(rej.Hint) == "" {
+			t.Errorf("command %q: expected ENV_VAR_PROHIBITED with hint, got: %v", cmd, err)
+		}
+	}
+}
+
+func TestParseAndValidatePipeline_TargetedRefusalHints(t *testing.T) {
+	cases := []struct {
+		cmd      string
+		wantSub  string
+	}{
+		{`rm -rf /tmp/foo`, "delete_file"},
+		{`sed -i 's/a/b/' file.go`, "edit_file"},
+		{`awk '{print $1}' file.go`, "edit_file"},
+		{`find . | xargs ls`, "xargs"},
+		{`env FOO=1 go test`, "VAR=val"},
+		{`python3 -c 'print(1)'`, "ADR 011"},
+	}
+
+	for _, tc := range cases {
+		err := ParseAndValidatePipeline(tc.cmd, DefaultAllowedCommands)
+		var rej *RejectionError
+		if !errors.As(err, &rej) || rej.Code != "COMMAND_NOT_ALLOWED" {
+			t.Fatalf("command %q: expected COMMAND_NOT_ALLOWED, got: %v", tc.cmd, err)
+		}
+		if !strings.Contains(rej.Hint, tc.wantSub) {
+			t.Errorf("command %q: expected hint containing %q, got: %q", tc.cmd, tc.wantSub, rej.Hint)
+		}
+	}
+}

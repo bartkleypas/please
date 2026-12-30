@@ -54,26 +54,199 @@ var CommandTimeoutTiers = map[string]time.Duration{
 	"npm":   SlowCommandTimeout,
 }
 
-// extractPipelineBinaries splits a compound shell command on pipeline separators
-// and returns the leading raw binary token of each non-empty segment.
-func extractPipelineBinaries(command string) []string {
-	normalized := strings.TrimSpace(command)
-	normalized = strings.ReplaceAll(normalized, "&&", "\n")
-	normalized = strings.ReplaceAll(normalized, "||", "\n")
-	normalized = strings.ReplaceAll(normalized, ";", "\n")
-	normalized = strings.ReplaceAll(normalized, "|", "\n")
+type pipelineSegment struct {
+	EnvVars []string
+	Binary  string
+}
 
-	var binaries []string
-	for _, segment := range strings.Split(normalized, "\n") {
-		seg := strings.TrimSpace(segment)
-		if seg == "" {
+// isEnvAssignment reports whether token matches VAR=value (POSIX identifier followed by '=').
+func isEnvAssignment(token string) (string, bool) {
+	eqIdx := strings.IndexByte(token, '=')
+	if eqIdx <= 0 {
+		return "", false
+	}
+	name := token[:eqIdx]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return "", false
+		}
+		if !isLetter && !isDigit {
+			return "", false
+		}
+	}
+	return name, true
+}
+
+func isBlockedEnvAssignment(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	for _, prefix := range []string{"LD_", "DYLD_", "PLEASE_", "BASH_FUNC_"} {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	switch upper {
+	case "PATH", "IFS", "ENV", "BASH_ENV", "CDPATH", "GLOBIGNORE",
+		"SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "PS4", "GCONV_PATH",
+		"PYTHONPATH", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT",
+		"GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF",
+		"EDITOR", "VISUAL":
+		return true
+	}
+	return false
+}
+
+// parsePipelineSegments performs a conservative, quote-aware split of compound shell commands
+// on unquoted separators (&&, ||, ;, |, \n), respecting single quotes, double quotes, and
+// backslash escapes, and extracts leading inline VAR=val environment prefixes per segment.
+func parsePipelineSegments(command string) ([]pipelineSegment, error) {
+	var segments []pipelineSegment
+	var words []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	flushToken := func() {
+		if inToken {
+			words = append(words, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+
+	flushSegment := func() error {
+		flushToken()
+		if len(words) == 0 {
+			return nil
+		}
+		var envVars []string
+		idx := 0
+		for idx < len(words) {
+			key, ok := isEnvAssignment(words[idx])
+			if !ok {
+				break
+			}
+			envVars = append(envVars, key)
+			idx++
+		}
+		if idx >= len(words) {
+			return NewRejectionError(
+				"EMPTY_COMMAND",
+				"invalid command: environment assignment without a command",
+				"Provide an allow-listed command after inline VAR=val prefixes (e.g. CGO_ENABLED=0 go test ./...).",
+				"execute_command", "help",
+			)
+		}
+		segments = append(segments, pipelineSegment{
+			EnvVars: envVars,
+			Binary:  words[idx],
+		})
+		words = nil
+		return nil
+	}
+
+	for i := 0; i < len(command); i++ {
+		ch := command[i]
+
+		if escaped {
+			cur.WriteByte(ch)
+			inToken = true
+			escaped = false
 			continue
 		}
-		parts := strings.Fields(seg)
-		if len(parts) == 0 {
+
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			inToken = true
 			continue
 		}
-		binaries = append(binaries, parts[0])
+
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+				inToken = true
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			inToken = true
+			continue
+		}
+
+		switch ch {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case ' ', '\t', '\r':
+			flushToken()
+		case ';', '\n':
+			if err := flushSegment(); err != nil {
+				return nil, err
+			}
+		case '|':
+			if i+1 < len(command) && command[i+1] == '|' {
+				i++
+			}
+			if err := flushSegment(); err != nil {
+				return nil, err
+			}
+		case '&':
+			if i+1 < len(command) && command[i+1] == '&' {
+				i++
+				if err := flushSegment(); err != nil {
+					return nil, err
+				}
+			} else {
+				cur.WriteByte(ch)
+				inToken = true
+			}
+		default:
+			cur.WriteByte(ch)
+			inToken = true
+		}
+	}
+
+	if inSingle || inDouble {
+		return nil, NewRejectionError(
+			"UNCLOSED_QUOTE",
+			"syntax error: unclosed quote in command",
+			"Balance all single (') and double (\") quotes in the shell command.",
+			"execute_command", "help",
+		)
+	}
+	if err := flushSegment(); err != nil {
+		return nil, err
+	}
+	return segments, nil
+}
+
+// extractPipelineBinaries returns the leading binary token of each pipeline segment
+// using quote-aware parsing and skipping safe inline VAR=val prefixes.
+func extractPipelineBinaries(command string) []string {
+	segments, err := parsePipelineSegments(command)
+	if err != nil {
+		return nil
+	}
+	binaries := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		binaries = append(binaries, seg.Binary)
 	}
 	return binaries
 }
@@ -161,10 +334,29 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 		)
 	}
 
-	// 2. Validate every binary across pipeline separators: &&, ||, ;, |, and newlines
-	for _, rawBinary := range extractPipelineBinaries(trimmed) {
+	// 2. Quote-aware validation of inline VAR=val prefixes and every binary across pipeline separators
+	segments, err := parsePipelineSegments(trimmed)
+	if err != nil {
+		return err
+	}
+
+	for _, seg := range segments {
+		for _, envKey := range seg.EnvVars {
+			if isBlockedEnvAssignment(envKey) {
+				return NewRejectionError(
+					"ENV_VAR_PROHIBITED",
+					fmt.Sprintf("security error: overriding environment variable %q is prohibited in sandbox", envKey),
+					fmt.Sprintf("Environment variable %q cannot be overridden (protects PATH, dynamic linker, shell hooks, and harness sentinels). Use safe non-privileged VAR=val prefixes or tool arguments like 'cwd'.", envKey),
+					"execute_command", "help",
+				)
+			}
+		}
+
+		// Extract base name if full path is used (e.g. /usr/bin/git -> git)
+		binary := filepath.Base(seg.Binary)
+
 		// Disallow sudo explicitly
-		if rawBinary == "sudo" {
+		if seg.Binary == "sudo" || binary == "sudo" {
 			return NewRejectionError(
 				"SUDO_PROHIBITED",
 				"security error: sudo is strictly prohibited",
@@ -172,9 +364,6 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 				"read_file", "edit_file", "write_file",
 			)
 		}
-
-		// Extract base name if full path is used (e.g. /usr/bin/git -> git)
-		binary := filepath.Base(rawBinary)
 
 		allowed := false
 		for _, a := range allowedList {
@@ -185,28 +374,64 @@ func ParseAndValidatePipeline(command string, allowedList []string) error {
 		}
 
 		if !allowed {
-			if binary == "cd" {
+			switch binary {
+			case "cd":
 				return NewRejectionError(
 					"COMMAND_NOT_ALLOWED",
 					"security error: shell builtin 'cd' is not allowed in execute_command",
 					"Use the optional 'cwd' parameter on execute_command (relative to the workspace root) instead of chaining 'cd ... && ...'.",
 					"execute_command", "list_directory",
 				)
-			}
-			if binary == "please" || binary == "please-acp" {
+			case "please", "please-acp":
 				return NewRejectionError(
 					"COMMAND_NOT_ALLOWED",
 					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
 					"Subprocess 'please' is blocked by ADR 023. Use native in-process tools instead: call 'help' for the full capability map, or use 'memory_recall', 'inspect_receipt', or 'spawn_subagent'.",
 					"help", "memory_recall", "inspect_receipt", "spawn_subagent",
 				)
+			case "rm", "rmdir":
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+					"Shell deletion is excluded from the allow-list. Use the native 'delete_file' tool for workspace files, or build-tool clean verbs (e.g. make/cargo/blood).",
+					"delete_file", "list_directory", "help",
+				)
+			case "sed", "awk":
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+					fmt.Sprintf("Command %q is excluded from the allow-list (bypasses workspace path quarantine on in-place edits). Use native 'edit_file' (regex/line-replace), 'grep_search', or 'read_file' instead.", binary),
+					"edit_file", "grep_search", "read_file",
+				)
+			case "xargs":
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					"security error: command 'xargs' is not in the allow-list under active sandbox policy",
+					"Command 'xargs' is blocked to preserve binary allow-list enforcement. Pipe directly into allow-listed commands or issue separate tool calls.",
+					"help", "grep_search", "find",
+				)
+			case "env":
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					"security error: command 'env' is not in the allow-list under active sandbox policy",
+					"Command 'env' is blocked to preserve binary allow-list enforcement. Pass safe inline VAR=val prefixes directly before an allow-listed command instead (e.g. CGO_ENABLED=0 go test ./...).",
+					"execute_command", "help",
+				)
+			case "python", "python3", "node", "perl", "ruby", "sh", "bash", "zsh":
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+					fmt.Sprintf("Interpreter/shell %q is blocked by ADR 011. Use native tools (read_file, edit_file, grep_search) or an allow-listed toolchain binary.", binary),
+					"help", "read_file", "edit_file", "grep_search",
+				)
+			default:
+				return NewRejectionError(
+					"COMMAND_NOT_ALLOWED",
+					fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
+					fmt.Sprintf("Command %q is not allow-listed. Use native tools (read_file, grep_search, edit_file, write_file, list_directory, help) or an allowed binary: %s.", binary, strings.Join(allowedList, ", ")),
+					"help", "read_file", "grep_search", "edit_file",
+				)
 			}
-			return NewRejectionError(
-				"COMMAND_NOT_ALLOWED",
-				fmt.Sprintf("security error: command '%s' is not in the allow-list under active sandbox policy", binary),
-				fmt.Sprintf("Command %q is not allow-listed. Use native tools (read_file, grep_search, edit_file, write_file, list_directory, help) or an allowed binary: %s.", binary, strings.Join(allowedList, ", ")),
-				"help", "read_file", "grep_search", "edit_file",
-			)
 		}
 	}
 
