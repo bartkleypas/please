@@ -381,4 +381,36 @@ All updates and modifications to this knowledge bundle are tracked chronological
     * Branched `kbartley/v0.4.0-roadmap` from `v0.3.3` (`main`) and partitioned upcoming work into **Track A (Maintenance)**: `internal/tui/commands.go` decomposition, zero-build embedded web inspector hygiene (`internal/server/assets/index.html`, reserving rich web SPAs for a sibling workspace), safe Go module/`1.27` updates, and isolated `coder/acp-go-sdk v0.20.0` migration; and **Track B (Features)**: Sensory Organ & inference-time orientation (Candidate ADR-026), parallel subagent fan-out, and additional `WireCodec`s.
     * Linked [docs/roadmap_v0.4.0.md](docs/roadmap_v0.4.0.md) in [GEMINI.md](GEMINI.md) and [index.md](index.md).
 
+## 2026-12-26 (`v0.3.4`)
+
+* **Completed `v0.4.0` Maintenance Track (`M1`–`M4`)**:
+    * **M1**: Decomposed `internal/tui/commands.go` into cohesive domain modules (`commands_config.go`, `commands_session.go`, `commands_memory.go`, `commands_worktree.go`).
+    * **M2**: Polished the zero-build embedded web inspector (`internal/server/assets/index.html`) with SSE live refresh, session heads, and `SmartReceipt` metadata.
+    * **M3**: Upgraded to Go 1.27, adopted stdlib `uuid`, added `goroutineleak` checks with `Close()` on `SQLiteStorage`/`Manager`, and modernized CI workflows.
+    * **M4**: Migrated `coder/acp-go-sdk` to `v0.20.0` with compile-time interface assertions.
+* **Model-Facing Ergonomics, Shape Tests & Turn Provenance (`43fc0c3`)**:
+    * Added in-process policy-aware capability projection (`help` sensory tool + `please help`/`capabilities`) in [capabilities.go](internal/tools/capabilities.go) and [diagnostics.go](cmd/please/diagnostics.go) without allow-listing `please` as a subprocess.
+    * Added structured `RejectionError`/`RejectionEnvelope` in [rejection.go](internal/tools/rejection.go), wired across tool dispatch, sandbox, exec, loop circuit breaker, and consent denials, plus relational shape tests in [ergonomics_shape_test.go](internal/tools/ergonomics_shape_test.go) and [shaper_shape_test.go](internal/engine/shaper_shape_test.go).
+    * Added `TurnProvenance` stamping (`harness_version`, `git_sha`, sampler settings, `system_prefix_hash`, `prompt_hash`, `step_prefix_hashes`, `intra_turn_kv_reuse`) in [provenance.go](internal/engine/provenance.go) and `please vault export` JSONL escape hatch in [vault.go](cmd/please/vault.go).
+* **Graduated Layer 0 `internal/lang` ([ADR-026](decisions/026-sexp-policy-language-graduation.md)) & `please eval` (`3cbb0dd`, `1f50f27`, `8900ca6`, `7a24b81`)**:
+    * Graduated the zero-dependency S-expression core from `please-ship/internal/sexp` into Layer 0 [internal/lang](internal/lang/index.md).
+    * Hardened with short-circuiting `and`/`or`, core predicates/string builtins (`not`, `null?`, `string-append`, `string-prefix?`, `string-contains?`, `apply`), `EvalError.Frames`/`FormatStack`, canonical SHA-256 `Hash`, `EvalBudget`/context cancellation, race-safe `Env.Seal`/`Fork`, and finite IEEE-754 `Float` with `-0.0` normalization and round-trip `Format`/`Hash`.
+    * Added `please eval` CLI subcommand ([eval.go](cmd/please/eval.go)) supporting inline expressions, `-f <file>`, stdin, `--hash`, `--pretty`, `--json`, and budget flags.
+
+## 2026-12-30
+
+* **Execution Ergonomics & Shell Security (`6527d01`, `bfdf4eb`, `3c9e68f`, `6869e0c`)**:
+    * Surfaced stderr to models on failed commands, added workspace-confined `cwd` parameter on `execute_command`, tiered command timeouts (`DefaultCommandTimeout` 30s / `SlowCommandTimeout` 180s), and added `blood` to `DefaultAllowedCommands` and `CommandTimeoutTiers`.
+    * Replaced naive separator splitting with quote-aware `parsePipelineSegments` in [exec.go](internal/tools/exec.go), added safe inline `VAR=val` prefixes with `ENV_VAR_PROHIBITED` blocking privileged/hook overrides, and added targeted 1-hop refusal hints for `rm`/`rmdir`, `sed`/`awk`, `xargs`, `env`, and blocked interpreters/shells.
+* **Interactive `/config` Modal Screen & Viewport Wrapping Fix (`5e1915a`)**:
+    * Added `ConfigLayer` and `ConfigEditOverlay` ([config_layer.go](internal/tui/config_layer.go)) with Arrow/Vim navigation, grouped sections, origin badges, redacted secret display, and modal editing; extracted `applyConfigField` and retired individual `/config <subcmd>` commands and `/help` entries.
+    * Fixed Bubble Tea chat viewport soft-wrap overflow and stale height calculation via cell-width-aware `wrapText` ([utils.go](internal/tui/utils.go)), wrapped tool/image rows ([chat.go](internal/tui/chat.go)), and dynamic `syncViewportDimensions()` ([view.go](internal/tui/view.go)).
+* **`.please/policy.sexp` Predicates & Option A Evaporating Runway Wrap-Up (`222928a`)**:
+    * Added optional quarantined `.please/policy.sexp` predicate engine ([policy.go](internal/tools/policy.go)) layered strictly above the Go security floor, surfacing `policy_hash` in `CapabilityMap` and `TurnProvenance`.
+    * Replaced silent `toolSpecs = nil` capping in [harness.go](internal/engine/harness.go) with Option A evaporating runway bumpers (Yellow warning, Red final-step notice keeping `toolSpecs` intact), hard `RUNWAY_EXHAUSTED` guard, guaranteed 1-shot forced-synthesis recovery pass, and `runway_capped` provenance stamping.
+* **OKF & ADR Bookkeeping Sweep**:
+    * Added [ADR-027](decisions/027-model-ergonomics-provenance-and-runway-wrapup.md) and [ADR-028](decisions/028-programmable-sexp-tool-policy-predicates.md) and registered both in [decisions/index.md](decisions/index.md).
+    * Synchronized [GEMINI.md](GEMINI.md), [index.md](index.md), [README.md](README.md), and package indices (`lang`, `tools`, `engine`, `tui`, `cmd/please`) with `main` through `6869e0c`.
+
+
 

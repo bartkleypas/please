@@ -8,9 +8,10 @@ Unlike linear chat applications, `Please` treats conversations as a **Directed A
 
 ## ✨ Features
 
-### 🏗️ Engine & Memory Architecture (`v0.3.3`)
+### 🏗️ Engine & Memory Architecture (`v0.3.4+`)
 * **DAG-Based Navigation & Named Sessions:** Branch, prune, and jump across multiple conversation timelines (`main`, `experiment`, `sub_<id>`) with session-guarded lineage protection.
-* **Canonical `SessionHarness` Execution ([ADR 019](decisions/019-lifecycle-convergence-and-canonical-harness-standardization.md)):** Unifies streaming thoughts, tokens, multi-step tool loops, and interactive human consent gates (`PermissionGate`) across standalone TUI, headless daemon (`SessionActor`), and IDE ACP.
+* **Canonical `SessionHarness` Execution ([ADR 019](decisions/019-lifecycle-convergence-and-canonical-harness-standardization.md), [ADR 027](decisions/027-model-ergonomics-provenance-and-runway-wrapup.md)):** Unifies streaming thoughts, tokens, multi-step tool loops, interactive human consent gates (`PermissionGate`), `TurnProvenance` stamping (`system_prefix_hash`, `intra_turn_kv_reuse`, `policy_hash`), and KV-cache-friendly evaporating runway bumpers with a guaranteed 1-shot forced-synthesis recovery pass across standalone TUI, headless daemon (`SessionActor`), and IDE ACP.
+* **Self-Describing Capabilities & `.please/policy.sexp` ([ADR 026](decisions/026-sexp-policy-language-graduation.md)–[ADR 028](decisions/028-programmable-sexp-tool-policy-predicates.md)):** In-process `help` capability projection (model tool + `please help --json`), structured non-dead-end `RejectionEnvelope`s, quote-aware shell validation with safe inline `VAR=val` prefixes and `cwd`, and optional quarantined `.please/policy.sexp` predicates evaluated in Layer 0 `internal/lang` strictly above the Go security floor.
 * **Cache-Stable Context Shaping ([ADR 020](decisions/020-cache-stable-context-shaping-and-pure-prompt-projections.md)):** Pure read-only `ContextShaper` projections (`sigmoid` default, `window`, `exponential`) driven strictly by topological step distance ($\Delta d$) and token fill ratio—zero wall-clock time decay, preserving **Monotonic Prefix Invariance** for instant KV-cache reuse. See [Cache-Stable Context Shaping & Smart Receipt Paging](docs/context_resonance.md).
 * **Three-Tier Memory & Smart Receipts ([ADR 014](decisions/014-persistent-agent-memory-and-cybernetic-recall.md), [ADR 021](decisions/021-tiered-sensory-storage-and-observation-compaction.md)):**
   * **L1 (Working Context Window):** Ephemeral in-flight prompt buffer shaped by `ContextShaper`.
@@ -95,9 +96,15 @@ please memory diagnose
 # Prune stale scratchpad memories older than 30 days
 please memory prune --older-than 720h
 
-# Decrypt an encrypted SQLite vault or clean orphaned observation blobs
+# Decrypt an encrypted SQLite vault, clean orphaned observation blobs, or export JSONL traces
 please vault decrypt -v ./.please/vault.db
 please vault clean -v ./.please/vault.db
+please vault export -v ./.please/vault.db -s main | jq 'select(.role=="assistant") | {id, model: .provenance.model, sys_hash: .provenance.system_prefix_hash, policy_hash: .provenance.policy_hash}'
+
+# Inspect compiled capabilities or evaluate/hash S-expression policies (Layer 0 internal/lang)
+please help --json --policy standard
+please eval '(string-prefix? "go test ./..." "go test")'
+please eval --hash -f ./.please/policy.sexp
 ```
 
 ---
@@ -245,14 +252,7 @@ Inside the interactive TUI, use these slash commands to navigate the DAG and con
 | `/jump <id>` | Teleport to a specific node using its ID prefix (rewinds user turns for rapid re-editing). |
 | `/mark [id]` / `/unmark <id>` | Place or remove a bookmark on a node. |
 | `/persona` | Branch the conversation into a new timeline with a custom system prompt. |
-| `/config` | View segmented Server/Client configuration sheet (with redacted encryption secrets). |
-| `/config workspace <path\|default>` | Set or reset the active workspace directory root. |
-| `/config key <secret\|default>` | Set or clear the AES-256-GCM vault encryption key. |
-| `/config remote <url>` | Set the remote daemon endpoint URL. |
-| `/config worktree <on\|off>` | Toggle automatic Git worktree isolation for named sessions. |
-| `/config signats <on\|off>` | Toggle LLM emoji turn signature steering. |
-| `/config telemetry <on\|off>` | Toggle `<ADDITIONAL_METADATA>` peripheral workspace telemetry. |
-| `/config temp\|top_p\|top_k\|ctx\|max_tokens <val>` | Adjust model sampling and context window parameters on the fly. |
+| `/config` | Open the interactive configuration screen (`↑`/`↓` or `j`/`k` to navigate, `Enter` to edit via modal overlay, `Esc`/`q` to exit). Redacts secrets automatically. |
 | `/bell [on \| off]` | Toggle phonic terminal bell (`\a`) on turn completion and consent gates. |
 | `/pacing [on \| off]` | Toggle punctuation-sensitive natural reading pacing for streamed replies. |
 | `/server [on \| off]` | Control the embedded web visualization server. |
@@ -317,5 +317,6 @@ The codebase enforces a strict downward-only acyclic dependency graph across fou
   * [`internal/providers/`](internal/providers/index.md): Ollama (`/api/chat`), `RawWireProvider` (`ollama-raw` on `/api/generate` with `WireCodec` control-token lexing), OpenAI, Remote Daemon SSE, and Mock LLM drivers.
   * [`internal/config/`](internal/config/index.md): Schema v2 configuration, `.please/` workspace discovery ladder, and migrations.
   * [`internal/worktree/`](internal/worktree/index.md): Out-of-tree ephemeral Git worktree manager for concurrent sessions and delegated subagents.
-* **Layer 0 — Core Domain Primitives (Zero Internal Dependencies)**
+* **Layer 0 — Core Domain & Language Primitives (Zero Internal Dependencies)**
   * [`internal/domain/`](internal/domain/index.md): Foundational `Message`, `Role`, `ToolCall`, `ToolObservation`, `SmartReceipt`, `ToolDefinition`, and `ModelOptions` contracts.
+  * [`internal/lang/`](internal/lang/index.md): Zero-dependency S-expression reader, lexical evaluator (`EvalBudget`, `Env.Seal`/`Fork`, finite `Float`), and canonical `Format`/`PrettyPrint`/`Hash` engine ([ADR 026](decisions/026-sexp-policy-language-graduation.md)).
