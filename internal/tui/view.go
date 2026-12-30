@@ -94,8 +94,25 @@ func (m *Model) syncViewportDimensions() {
 	} else if activeView == "memories" || activeView == "memory_card" || m.ViewMode == ModeMemories {
 		m.Viewport.Height = m.Height - 6 - notifLines
 	} else {
-		// Chat mode: Title (2) + History borders (2) + Spacing (1) + Input box (5) + Spacing (1) + Footer (1) = 12
-		m.Viewport.Height = m.Height - 12 - notifLines
+		// Chat mode: account for actual TextInput height plus dynamic status/attachment/overlay rows
+		// so Viewport.Height matches View() before GotoBottom() computes YOffset.
+		inputH := m.TextInput.Height()
+		if inputH <= 0 {
+			inputH = 3
+		}
+		extraLines := 0
+		if m.ViewStack != nil && m.ViewStack.Top() != nil && m.ViewStack.Top().IsOverlay() && m.ViewStack.Top().Name() != "memory_card" {
+			if ov := m.ViewStack.Top().View(m.Width, m.Height); ov != "" {
+				extraLines += strings.Count(ov, "\n") + 2
+			}
+		} else if m.IsCompressing || m.IsThinking {
+			extraLines += 2
+		}
+		if len(m.PendingImages) > 0 {
+			extraLines += 2
+		}
+		// Title (2) + History borders (2) + Gap (1) + Input box (inputH+2) + Gap (1) + Footer (1) = 9 + inputH
+		m.Viewport.Height = m.Height - (9 + inputH) - notifLines - extraLines
 	}
 
 	if m.Viewport.Height < 4 {
@@ -128,7 +145,7 @@ func (m Model) View() string {
 
 	if m.ViewStack != nil && m.ViewStack.Top() != nil {
 		top := m.ViewStack.Top()
-		if !top.IsOverlay() && top.Name() != "chat" && top.Name() != "map" && top.Name() != "memories" {
+		if top.Name() == "config_edit" || (!top.IsOverlay() && top.Name() != "chat" && top.Name() != "map" && top.Name() != "memories") {
 			return top.View(m.Width, m.Height)
 		}
 	}

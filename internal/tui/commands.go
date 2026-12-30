@@ -259,7 +259,7 @@ func (c *HelpCommand) Execute(m *Model, args []string) (tea.Model, tea.Cmd) {
 	s.WriteString("  /mark [id]      Bookmark the current or specified node (suffix match)\n")
 	s.WriteString("  /unmark <id>    Remove a bookmark from a node (suffix match)\n")
 	s.WriteString("  /persona        Start a new timeline with a new system prompt\n")
-	s.WriteString("  /config         View or update application settings\n")
+	s.WriteString("  /config         Open the interactive configuration screen\n")
 	s.WriteString("  /sync           Reload the graph from disk to sync sessions\n")
 	s.WriteString("  /gc             Permanently scrub soft-deleted nodes from disk\n")
 	s.WriteString("  /server         Control the web visualization server (/server on|off|status)\n")

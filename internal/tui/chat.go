@@ -25,10 +25,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 	if m.AuditMode {
 		prefix = fmt.Sprintf("%s (%s)", prefix, node.ID)
 	}
-	wrapWidth := m.Width - 4
-	if wrapWidth <= 0 {
-		wrapWidth = 80
-	}
+	wrapWidth := m.chatWrapWidth()
 
 	var s strings.Builder
 	s.WriteString(roleStyle.Render(prefix))
@@ -36,10 +33,10 @@ func (m *Model) renderNode(node *graph.Node) string {
 
 	if len(node.Images) > 0 {
 		var filenames []string
-		for _, img := range node.Images {
-			filenames = append(filenames, filepath.Base(img))
+		for _, imgPath := range node.Images {
+			filenames = append(filenames, filepath.Base(imgPath))
 		}
-		s.WriteString(helpStyle.Render(fmt.Sprintf("  🖼️  [Images: %s]", strings.Join(filenames, ", "))))
+		s.WriteString(helpStyle.Render(wrapText(fmt.Sprintf("  🖼️  [Images: %s]", strings.Join(filenames, ", ")), wrapWidth)))
 		s.WriteString("\n")
 	}
 
@@ -83,7 +80,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 			}
 			for k := 0; k < count && tcCursor < len(node.ToolCalls); k++ {
 				call := node.ToolCalls[tcCursor]
-				s.WriteString(markStyle.Render(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments))))
+				s.WriteString(markStyle.Render(wrapText(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments)), wrapWidth)))
 				s.WriteString("\n")
 
 				if tcCursor < len(node.Observations) {
@@ -92,7 +89,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 					if len(summary) > 200 {
 						summary = summary[:200] + "... (truncated)"
 					}
-					s.WriteString(helpStyle.Render(fmt.Sprintf("  ✅ Result: %s", summary)))
+					s.WriteString(helpStyle.Render(wrapText(fmt.Sprintf("  ✅ Result: %s", summary), wrapWidth)))
 					s.WriteString("\n")
 				}
 				tcCursor++
@@ -105,7 +102,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 		}
 		for ; tcCursor < len(node.ToolCalls); tcCursor++ {
 			call := node.ToolCalls[tcCursor]
-			s.WriteString(markStyle.Render(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments))))
+			s.WriteString(markStyle.Render(wrapText(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments)), wrapWidth)))
 			s.WriteString("\n")
 
 			if tcCursor < len(node.Observations) {
@@ -114,7 +111,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 				if len(summary) > 200 {
 					summary = summary[:200] + "... (truncated)"
 				}
-				s.WriteString(helpStyle.Render(fmt.Sprintf("  ✅ Result: %s", summary)))
+				s.WriteString(helpStyle.Render(wrapText(fmt.Sprintf("  ✅ Result: %s", summary), wrapWidth)))
 				s.WriteString("\n")
 			}
 		}
@@ -136,7 +133,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 		// 2. Render Tool Interleaving (Lanes B & C)
 		for i, call := range node.ToolCalls {
 			// Announce Action (Lane B)
-			s.WriteString(markStyle.Render(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments))))
+			s.WriteString(markStyle.Render(wrapText(fmt.Sprintf("⚒️  Executing %s(%s)...", call.Function.Name, string(call.Function.Arguments)), wrapWidth)))
 			s.WriteString("\n")
 
 			// Render Observation if available (Lane C)
@@ -146,7 +143,7 @@ func (m *Model) renderNode(node *graph.Node) string {
 				if len(summary) > 200 {
 					summary = summary[:200] + "... (truncated)"
 				}
-				s.WriteString(helpStyle.Render(fmt.Sprintf("  ✅ Result: %s", summary)))
+				s.WriteString(helpStyle.Render(wrapText(fmt.Sprintf("  ✅ Result: %s", summary), wrapWidth)))
 				s.WriteString("\n")
 			}
 		}
@@ -172,7 +169,21 @@ func (m *Model) isThoughtExpanded(nodeID string) bool {
 	return !m.DefaultFoldThoughts
 }
 
+func (m *Model) chatWrapWidth() int {
+	// historyBoxStyle adds 2 border cols + 2 horizontal padding cols = 4 cols.
+	// Leave a 1-col safety margin so wide runes never trigger terminal soft-wrap.
+	w := m.Width - 5
+	if m.Width <= 0 {
+		return 76
+	}
+	if w < 16 {
+		return 16
+	}
+	return w
+}
+
 func (m *Model) updateViewportWithNode(node *graph.Node) {
+	m.syncViewportDimensions()
 	line := m.renderNode(node)
 	m.ChatHistoryBuffer += line
 	m.Viewport.SetContent(m.ChatHistoryBuffer)
@@ -181,10 +192,8 @@ func (m *Model) updateViewportWithNode(node *graph.Node) {
 }
 
 func (m *Model) updateViewportWithStreaming() {
-	wrapWidth := m.Width - 4
-	if wrapWidth <= 0 {
-		wrapWidth = 80
-	}
+	m.syncViewportDimensions()
+	wrapWidth := m.chatWrapWidth()
 
 	var s strings.Builder
 	s.WriteString(botStyle.Render(string(domain.RoleAssistant)))
@@ -287,6 +296,7 @@ func (m *Model) updateViewportContentPreservingOffset(savedOffset int) {
 	if m.Manager == nil {
 		return
 	}
+	m.syncViewportDimensions()
 	var s strings.Builder
 
 	path, err := m.Manager.GetPath(m.CurrentID)

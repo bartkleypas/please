@@ -356,9 +356,8 @@ func TestConfigCommand_RunnerOptions(t *testing.T) {
 	m := NewModel(cfg, graph, storage, ollamaProvider, "")
 
 	// 1. Set Temperature
-	_, _, handled := m.HandleCommand("/config temp 0.75")
-	if !handled {
-		t.Fatal("expected /config temp to be handled")
+	if _, err := applyConfigField(&m, "temp", "0.75"); err != nil {
+		t.Fatalf("expected applyConfigField temp to succeed: %v", err)
 	}
 	if m.Config.Server == nil || m.Config.Server.Options == nil || m.Config.Server.Options.Temperature == nil || *m.Config.Server.Options.Temperature != 0.75 {
 		t.Errorf("expected temperature to be 0.75, got %v", m.Config.Server)
@@ -368,31 +367,31 @@ func TestConfigCommand_RunnerOptions(t *testing.T) {
 	}
 
 	// 2. Set Top-P
-	m.HandleCommand("/config top_p 0.95")
+	_, _ = applyConfigField(&m, "top_p", "0.95")
 	if m.Config.Server.Options.TopP == nil || *m.Config.Server.Options.TopP != 0.95 {
 		t.Errorf("expected top_p to be 0.95, got %v", m.Config.Server.Options.TopP)
 	}
 
 	// 3. Set Top-K
-	m.HandleCommand("/config top_k 50")
+	_, _ = applyConfigField(&m, "top_k", "50")
 	if m.Config.Server.Options.TopK == nil || *m.Config.Server.Options.TopK != 50 {
 		t.Errorf("expected top_k to be 50, got %v", m.Config.Server.Options.TopK)
 	}
 
 	// 4. Set Context Size
-	m.HandleCommand("/config ctx 32768")
+	_, _ = applyConfigField(&m, "ctx", "32768")
 	if m.Config.Server.Options.NumCtx == nil || *m.Config.Server.Options.NumCtx != 32768 {
 		t.Errorf("expected num_ctx to be 32768, got %v", m.Config.Server.Options.NumCtx)
 	}
 
 	// 5. Set Max Tokens
-	m.HandleCommand("/config max_tokens 4096")
+	_, _ = applyConfigField(&m, "max_tokens", "4096")
 	if m.Config.Server.Options.MaxTokens == nil || *m.Config.Server.Options.MaxTokens != 4096 {
 		t.Errorf("expected max_tokens to be 4096, got %v", m.Config.Server.Options.MaxTokens)
 	}
 
 	// 6. Reset Temperature
-	m.HandleCommand("/config temp default")
+	_, _ = applyConfigField(&m, "temp", "default")
 	if m.Config.Server.Options.Temperature != nil {
 		t.Errorf("expected temperature to be reset to nil, got %v", m.Config.Server.Options.Temperature)
 	}
@@ -449,8 +448,13 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Fatalf("keystrokes leaked into TextInput during config view! Got: %q", m.TextInput.Value())
 	}
 
-	// 4. Update settings via HandleCommand while config view is open; verify live-updating
-	m.HandleCommand("/config temp 0.85")
+	// 4. Update settings via applyConfigField while config view is open; verify live-updating
+	cfgLayer := m.ViewStack.Top().(*ConfigLayer)
+	cfgLayer.setModel(&m)
+	if _, err := applyConfigField(&m, "temp", "0.85"); err != nil {
+		t.Fatalf("applyConfigField temp failed: %v", err)
+	}
+	cfgLayer.refreshOverride()
 	if m.Config.Server.Options == nil || m.Config.Server.Options.Temperature == nil || *m.Config.Server.Options.Temperature != 0.85 {
 		t.Fatalf("expected temperature to be 0.85, got %v", m.Config.Server.Options)
 	}
@@ -458,7 +462,8 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Errorf("expected ViewportOverride to live-update with new temperature, got:\n%s", m.ViewportOverride)
 	}
 
-	m.HandleCommand("/config penalty 1.10")
+	_, _ = applyConfigField(&m, "penalty", "1.10")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.Options.RepeatPenalty == nil || *m.Config.Server.Options.RepeatPenalty != 1.10 {
 		t.Fatalf("expected repeat penalty to be 1.10, got %v", m.Config.Server.Options.RepeatPenalty)
 	}
@@ -466,7 +471,8 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Errorf("expected ViewportOverride to live-update with new repeat penalty, got:\n%s", m.ViewportOverride)
 	}
 
-	m.HandleCommand("/config min_p 0.05")
+	_, _ = applyConfigField(&m, "min_p", "0.05")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.Options.MinP == nil || *m.Config.Server.Options.MinP != 0.05 {
 		t.Fatalf("expected min_p to be 0.05, got %v", m.Config.Server.Options.MinP)
 	}
@@ -474,8 +480,9 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Errorf("expected ViewportOverride to live-update with new min_p, got:\n%s", m.ViewportOverride)
 	}
 
-	// 4d. Run /config last_n 128 while config view is open
-	m.HandleCommand("/config last_n 128")
+	// 4d. Update last_n 128 while config view is open
+	_, _ = applyConfigField(&m, "last_n", "128")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.Options.RepeatLastN == nil || *m.Config.Server.Options.RepeatLastN != 128 {
 		t.Fatalf("expected repeat_last_n to be 128, got %v", m.Config.Server.Options.RepeatLastN)
 	}
@@ -483,8 +490,9 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Errorf("expected ViewportOverride to live-update with new repeat_last_n, got:\n%s", m.ViewportOverride)
 	}
 
-	// 4e. Run /config freq 0.15 while config view is open
-	m.HandleCommand("/config freq 0.15")
+	// 4e. Update freq 0.15 while config view is open
+	_, _ = applyConfigField(&m, "freq", "0.15")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.Options.FrequencyPenalty == nil || *m.Config.Server.Options.FrequencyPenalty != 0.15 {
 		t.Fatalf("expected frequency penalty to be 0.15, got %v", m.Config.Server.Options.FrequencyPenalty)
 	}
@@ -492,8 +500,9 @@ func TestViewportOverrideTextInputAndLiveUpdate(t *testing.T) {
 		t.Errorf("expected ViewportOverride to live-update with new frequency penalty, got:\n%s", m.ViewportOverride)
 	}
 
-	// 4f. Run /config sandbox strict while config view is open
-	m.HandleCommand("/config sandbox strict")
+	// 4f. Update sandbox strict while config view is open
+	_, _ = applyConfigField(&m, "sandbox", "strict")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.SandboxPolicy != "strict" {
 		t.Fatalf("expected sandbox policy to be 'strict', got %q", m.Config.Server.SandboxPolicy)
 	}
@@ -548,13 +557,15 @@ func TestConfigCommand_Workspace(t *testing.T) {
 
 	// 1. Initial workspace display
 	m.HandleCommand("/config")
-	if !strings.Contains(m.ViewportOverride, "Workspace:       (current directory)") {
+	cfgLayer := m.ViewStack.Top().(*ConfigLayer)
+	if !strings.Contains(m.ViewportOverride, "(current directory)") {
 		t.Errorf("expected initial workspace to be (current directory), got:\n%s", m.ViewportOverride)
 	}
 
 	// 2. Set workspace to custom directory
 	customWs := t.TempDir()
-	m.HandleCommand("/config workspace " + customWs)
+	_, _ = applyConfigField(&m, "workspace", customWs)
+	cfgLayer.refreshOverride()
 	if m.Config.Server.WorkspaceDir != customWs {
 		t.Errorf("expected WorkspaceDir to be %s, got %s", customWs, m.Config.Server.WorkspaceDir)
 	}
@@ -565,11 +576,12 @@ func TestConfigCommand_Workspace(t *testing.T) {
 	}
 
 	// 3. Reset workspace to default
-	m.HandleCommand("/config workspace default")
+	_, _ = applyConfigField(&m, "workspace", "default")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.WorkspaceDir != "" {
 		t.Errorf("expected WorkspaceDir to be empty after reset, got %s", m.Config.Server.WorkspaceDir)
 	}
-	if !strings.Contains(m.ViewportOverride, "Workspace:       (current directory)") {
+	if !strings.Contains(m.ViewportOverride, "(current directory)") {
 		t.Errorf("expected ViewportOverride to show (current directory), got:\n%s", m.ViewportOverride)
 	}
 }
@@ -588,13 +600,15 @@ func TestConfigCommand_EncryptionKey(t *testing.T) {
 
 	// 1. Initial display shows disabled
 	m.HandleCommand("/config")
-	if !strings.Contains(m.ViewportOverride, "Encryption:      (disabled)") {
+	cfgLayer := m.ViewStack.Top().(*ConfigLayer)
+	if !strings.Contains(m.ViewportOverride, "Encryption Key:") || !strings.Contains(m.ViewportOverride, "(disabled)") {
 		t.Errorf("expected initial encryption to be (disabled), got:\n%s", m.ViewportOverride)
 	}
 
 	// 2. Set encryption key
 	secretKey := "super-secret-key-12345"
-	m.HandleCommand("/config key " + secretKey)
+	_, _ = applyConfigField(&m, "key", secretKey)
+	cfgLayer.refreshOverride()
 	if m.Config.Server.EncryptionKey != secretKey {
 		t.Errorf("expected EncryptionKey to be %s, got %s", secretKey, m.Config.Server.EncryptionKey)
 	}
@@ -603,16 +617,17 @@ func TestConfigCommand_EncryptionKey(t *testing.T) {
 	if strings.Contains(m.ViewportOverride, secretKey) {
 		t.Fatalf("security violation: plaintext encryption key leaked in /config sheet display")
 	}
-	if !strings.Contains(m.ViewportOverride, "Encryption:      •••••••• (configured)") {
+	if !strings.Contains(m.ViewportOverride, "•••••••• (configured)") {
 		t.Errorf("expected redacted encryption display, got:\n%s", m.ViewportOverride)
 	}
 
 	// 4. Reset encryption key
-	m.HandleCommand("/config key default")
+	_, _ = applyConfigField(&m, "key", "default")
+	cfgLayer.refreshOverride()
 	if m.Config.Server.EncryptionKey != "" {
 		t.Errorf("expected EncryptionKey to be empty after reset, got %s", m.Config.Server.EncryptionKey)
 	}
-	if !strings.Contains(m.ViewportOverride, "Encryption:      (disabled)") {
+	if strings.Contains(m.ViewportOverride, "•••••••• (configured)") {
 		t.Errorf("expected disabled encryption display after reset, got:\n%s", m.ViewportOverride)
 	}
 }
@@ -1164,7 +1179,7 @@ func TestConfigCommand_Telemetry(t *testing.T) {
 	}
 
 	// 2. Toggle ON
-	m.HandleCommand("/config telemetry on")
+	_, _ = applyConfigField(&m, "telemetry", "on")
 	if !m.Config.EnableAmbientTelemetry() {
 		t.Errorf("expected ambient telemetry to be enabled, got false")
 	}
@@ -1174,12 +1189,12 @@ func TestConfigCommand_Telemetry(t *testing.T) {
 
 	// 3. Verify in /config render output
 	m.HandleCommand("/config")
-	if !strings.Contains(m.ViewportOverride, "Ambient Telemetry:  enabled (bounded XML leaf envelope)") {
+	if !strings.Contains(m.ViewportOverride, "Ambient Telemetry:") || !strings.Contains(m.ViewportOverride, "enabled (bounded XML leaf envelope)") {
 		t.Errorf("expected /config to display enabled telemetry, got:\n%s", m.ViewportOverride)
 	}
 
 	// 4. Toggle OFF
-	m.HandleCommand("/config telemetry off")
+	_, _ = applyConfigField(&m, "telemetry", "off")
 	if m.Config.EnableAmbientTelemetry() {
 		t.Errorf("expected ambient telemetry to be disabled, got true")
 	}
@@ -1189,7 +1204,7 @@ func TestConfigCommand_Telemetry(t *testing.T) {
 
 	// 5. Verify updated /config render output
 	m.HandleCommand("/config")
-	if !strings.Contains(m.ViewportOverride, "Ambient Telemetry:  disabled (pure human turns)") {
+	if !strings.Contains(m.ViewportOverride, "disabled (pure human turns)") {
 		t.Errorf("expected /config to display disabled telemetry, got:\n%s", m.ViewportOverride)
 	}
 }
@@ -1324,16 +1339,16 @@ func TestConfigCommand_Worktree(t *testing.T) {
 		t.Errorf("expected worktree isolation initially disabled")
 	}
 
-	// 2. Enable via /config worktree on
-	m.HandleCommand("/config worktree on")
+	// 2. Enable via applyConfigField worktree on
+	_, _ = applyConfigField(&m, "worktree", "on")
 	if !m.Config.EnableWorktreeIsolation() {
-		t.Errorf("expected worktree isolation enabled after /config worktree on")
+		t.Errorf("expected worktree isolation enabled after worktree on")
 	}
 
-	// 3. Disable via /config worktree off
-	m.HandleCommand("/config worktree off")
+	// 3. Disable via applyConfigField worktree off
+	_, _ = applyConfigField(&m, "worktree", "off")
 	if m.Config.EnableWorktreeIsolation() {
-		t.Errorf("expected worktree isolation disabled after /config worktree off")
+		t.Errorf("expected worktree isolation disabled after worktree off")
 	}
 }
 
@@ -1375,7 +1390,11 @@ func TestConfigCommand_ReadOnlyMode(t *testing.T) {
 	m := NewModel(cfg, graph, storage, mockProvider, "")
 
 	// 1. Modifying config in read-only mode should update in-memory and warn user
-	m.HandleCommand("/config model test-model")
+	notice, err := applyConfigField(&m, "model", "test-model")
+	if err != nil {
+		t.Fatalf("unexpected error in read-only mode: %v", err)
+	}
+	m.Notification = notice
 	if cfg.Server.Model != "test-model" {
 		t.Errorf("expected in-memory model to update to 'test-model', got: %s", cfg.Server.Model)
 	}
@@ -1500,14 +1519,14 @@ func TestBellCommand_AndPhonicStaging(t *testing.T) {
 		t.Errorf("expected /bell on to enable bell")
 	}
 
-	// 5. /config bell on/off
-	m.HandleCommand("/config bell off")
+	// 5. applyConfigField bell on/off
+	_, _ = applyConfigField(&m, "bell", "off")
 	if m.Config.EnableBellOnTurnComplete() {
-		t.Errorf("expected /config bell off to disable bell")
+		t.Errorf("expected bell off to disable bell")
 	}
-	m.HandleCommand("/config bell on")
+	_, _ = applyConfigField(&m, "bell", "on")
 	if !m.Config.EnableBellOnTurnComplete() {
-		t.Errorf("expected /config bell on to enable bell")
+		t.Errorf("expected bell on to enable bell")
 	}
 
 	// 6. Direct BellCmd execution writes \a to BellWriter
@@ -1759,23 +1778,23 @@ func TestTUI_ConfigOriginBadgesAndScopedSaving(t *testing.T) {
 
 	m := NewModel(cfg, g, store, mockProvider, "")
 
-	// 1. Verify renderConfigString output includes provenance badges and scope
-	cfgStr := m.renderConfigString()
+	// 1. Verify ConfigLayer summary output includes provenance badges and scope
+	cfgStr := NewConfigLayer(&m).RenderSummary()
 	if !strings.Contains(cfgStr, "Active Scope:    Workspace") {
-		t.Errorf("expected Active Scope: Workspace in renderConfigString, got:\n%s", cfgStr)
+		t.Errorf("expected Active Scope: Workspace in ConfigLayer summary, got:\n%s", cfgStr)
 	}
 	if !strings.Contains(cfgStr, "[workspace override]") {
-		t.Errorf("expected [workspace override] in renderConfigString, got:\n%s", cfgStr)
+		t.Errorf("expected [workspace override] in ConfigLayer summary, got:\n%s", cfgStr)
 	}
 	if !strings.Contains(cfgStr, "[workspace anchor]") {
-		t.Errorf("expected [workspace anchor] in renderConfigString, got:\n%s", cfgStr)
+		t.Errorf("expected [workspace anchor] in ConfigLayer summary, got:\n%s", cfgStr)
 	}
 	if !strings.Contains(cfgStr, "[global preference]") {
-		t.Errorf("expected [global preference] in renderConfigString, got:\n%s", cfgStr)
+		t.Errorf("expected [global preference] in ConfigLayer summary, got:\n%s", cfgStr)
 	}
 
-	// 2. Execute /config model new-project-model (Project setting)
-	m.HandleCommand("/config model new-project-model")
+	// 2. Execute applyConfigField model new-project-model (Project setting)
+	m.Notification, _ = applyConfigField(&m, "model", "new-project-model")
 	if !strings.Contains(m.Notification, filepath.Join(wsPlease, "config.json")) {
 		t.Errorf("expected notification to contain workspace config path, got: %s", m.Notification)
 	}
@@ -1809,8 +1828,8 @@ func TestTUI_ConfigOriginBadgesAndScopedSaving(t *testing.T) {
 		t.Errorf("expected origin workspace for sandbox_policy, got: %s", m.Config.GetOrigin("server.sandbox_policy"))
 	}
 
-	// 5. Execute /config key operator-secret (Operator secret: must persist to globalDir, never workspace)
-	m.HandleCommand("/config key operator-secret")
+	// 5. Execute applyConfigField key operator-secret (Operator secret: must persist to globalDir, never workspace)
+	m.Notification, _ = applyConfigField(&m, "key", "operator-secret")
 	if !strings.Contains(m.Notification, filepath.Join(globalDir, "config.json")) {
 		t.Errorf("expected notification to contain global config path for key, got: %s", m.Notification)
 	}
@@ -1826,10 +1845,10 @@ func TestTUI_ConfigOriginBadgesAndScopedSaving(t *testing.T) {
 		t.Errorf("leaked encryption key into workspace config file!")
 	}
 
-	// 6. Execute /config key "" (quoted empty string: must clear key, not set literal quotes)
-	m.HandleCommand(`/config key ""`)
+	// 6. Execute applyConfigField key "" (quoted empty string: must clear key, not set literal quotes)
+	m.Notification, _ = applyConfigField(&m, "key", `""`)
 	if m.Config.Server.EncryptionKey != "" {
-		t.Errorf("expected empty encryption key after /config key \"\", got: %q", m.Config.Server.EncryptionKey)
+		t.Errorf("expected empty encryption key after key \"\", got: %q", m.Config.Server.EncryptionKey)
 	}
 	globalBytesCleared, err := os.ReadFile(filepath.Join(globalDir, "config.json"))
 	if err != nil || strings.Contains(string(globalBytesCleared), "operator-secret") {
