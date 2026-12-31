@@ -411,3 +411,148 @@ func TestShape_ToolCallObservationPairingIntegrity(t *testing.T) {
 		}
 	}
 }
+
+// TestShape_IntraTurnKVPrefixReuse verifies the ADR-0002 intra-turn KV-cache prefix invariant:
+// under normal capacity (rawFill < 0.60), sequential multi-hop tool calls (>1 KB each) inside a
+// single active turn remain strictly append-only (minReuse >= 0.99 across hops 1..6), while
+// under high context pressure (rawFill >= 0.60), rolling compaction engages as a safety valve.
+func TestShape_IntraTurnKVPrefixReuse(t *testing.T) {
+	curves := []string{"sigmoid", "window", "resonance"}
+
+	buildActiveTurnPath := func(hops int) []*graph.Node {
+		base := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		root := &graph.Node{
+			ID:        "root",
+			Role:      domain.RoleSystem,
+			Content:   "You are a precise systems engineering assistant.",
+			Timestamp: base,
+		}
+		user := &graph.Node{
+			ID:        "user_01",
+			ParentID:  "root",
+			Role:      domain.RoleUser,
+			Content:   "Read six files and compare them in a single turn.",
+			Timestamp: base.Add(time.Minute),
+		}
+		asst := &graph.Node{
+			ID:        "asst_01",
+			ParentID:  "user_01",
+			Role:      domain.RoleAssistant,
+			Timestamp: base.Add(2 * time.Minute),
+			Metadata:  make(map[string]string),
+		}
+		var segments []AssistantSegment
+		for i := 1; i <= hops; i++ {
+			callID := fmt.Sprintf("call_%d", i)
+			asst.ToolCalls = append(asst.ToolCalls, domain.ToolCall{
+				ID:   callID,
+				Type: "function",
+				Function: struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				}{
+					Name:      "read_file",
+					Arguments: json.RawMessage(fmt.Sprintf(`{"path":"pkg/file_%d.go"}`, i)),
+				},
+			})
+			asst.Observations = append(asst.Observations, domain.ToolObservation{
+				ToolCallID: callID,
+				Result:     strings.Repeat(fmt.Sprintf("file_%d_line_payload_value ", i), 90), // ~2.4 KB per hop
+			})
+			segments = append(segments, AssistantSegment{
+				Content:   fmt.Sprintf("Inspecting file %d.", i),
+				Thought:   fmt.Sprintf("Reading file %d for comparison.", i),
+				ToolCount: 1,
+			})
+		}
+		segJSON, _ := json.Marshal(segments)
+		asst.Metadata["segments"] = string(segJSON)
+		return []*graph.Node{root, user, asst}
+	}
+
+	t.Run("normal_capacity_append_only_kv_reuse", func(t *testing.T) {
+		const normalBudget = 32768
+		for _, curve := range curves {
+			shaper := NewContextShaper(curve, ShapeOptions{})
+			var prev string
+			minReuse := 1.0
+			var ratios []float64
+			var lastMsgs []domain.Message
+
+			for hop := 1; hop <= 6; hop++ {
+				path := buildActiveTurnPath(hop)
+				msgs, err := shaper.ShapeContext(context.Background(), path, normalBudget)
+				if err != nil {
+					t.Fatalf("[%s] ShapeContext(hop=%d) failed: %v", curve, hop, err)
+				}
+				curr := serializePromptMessages(msgs)
+				if prev != "" {
+					r := commonPrefixRatio(prev, curr)
+					ratios = append(ratios, r)
+					if r < minReuse {
+						minReuse = r
+					}
+				}
+				prev = curr
+				lastMsgs = msgs
+			}
+
+			t.Logf("[intra-turn normal budget=%d] %-9s min_kv_reuse=%.4f per_hop=%v", normalBudget, curve, minReuse, ratios)
+			if minReuse < 0.99 {
+				t.Errorf("[%s] expected append-only intra-turn min_kv_reuse >= 0.99 across hops 1..6, got %.4f (ratios=%v)", curve, minReuse, ratios)
+			}
+
+			obsSeen := 0
+			for _, m := range lastMsgs {
+				if m.Role == domain.RoleTool {
+					obsSeen++
+					if strings.Contains(m.Content, "Detailed results omitted") {
+						t.Errorf("[%s] expected %s to remain uncompacted under normal capacity, got: %s", curve, m.ToolCallID, m.Content)
+					}
+				}
+			}
+			if obsSeen != 6 {
+				t.Errorf("[%s] expected 6 tool observations on hop 6, got %d", curve, obsSeen)
+			}
+		}
+	})
+
+	t.Run("high_pressure_safety_valve_bounds_context", func(t *testing.T) {
+		const tightBudget = 3000
+		path := buildActiveTurnPath(6)
+		rawChars := rawTrajectoryChars(path)
+
+		for _, curve := range curves {
+			shaper := NewContextShaper(curve, ShapeOptions{})
+			msgs, err := shaper.ShapeContext(context.Background(), path, tightBudget)
+			if err != nil {
+				t.Fatalf("[%s] ShapeContext(hop=6, tight) failed: %v", curve, err)
+			}
+			shapedChars := totalPromptChars(msgs)
+			t.Logf("[intra-turn pressured budget=%d] %-9s shaped_chars=%d raw_chars=%d", tightBudget, curve, shapedChars, rawChars)
+			if shapedChars >= rawChars {
+				t.Errorf("[%s] expected pressured shaped_chars (%d) < raw_chars (%d)", curve, shapedChars, rawChars)
+			}
+
+			obsMap := make(map[string]string)
+			for _, m := range msgs {
+				if m.Role == domain.RoleTool {
+					obsMap[m.ToolCallID] = m.Content
+				}
+			}
+			for i := 1; i <= 4; i++ {
+				id := fmt.Sprintf("call_%d", i)
+				if !strings.Contains(obsMap[id], "Detailed results omitted") {
+					t.Errorf("[%s] expected %s to be compacted under high pressure, got: %s", curve, id, obsMap[id])
+				}
+			}
+			for i := 5; i <= 6; i++ {
+				id := fmt.Sprintf("call_%d", i)
+				want := fmt.Sprintf("file_%d_line_payload_value", i)
+				if !strings.Contains(obsMap[id], want) {
+					t.Errorf("[%s] expected %s to retain full fidelity under high pressure, got: %s", curve, id, obsMap[id])
+				}
+			}
+		}
+	})
+}

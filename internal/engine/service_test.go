@@ -753,94 +753,120 @@ func TestBuildLLMContext_EphemeralToolCompaction(t *testing.T) {
 }
 
 func TestBuildLLMContext_IntraTurnRollingCompaction(t *testing.T) {
-	mgr := NewManager(graph.NewGraph(), &MockStorage{})
-	mgr.NumCtx = 131072
+	buildFixture := func(numCtx int) (*Manager, *graph.Node) {
+		mgr := NewManager(graph.NewGraph(), &MockStorage{})
+		mgr.NumCtx = numCtx
 
-	root, _ := mgr.CreateNode("", domain.RoleSystem, "System prompt", false)
-	user, _ := mgr.CreateNode(root.ID, domain.RoleUser, "Analyze multiple files", false)
+		root, _ := mgr.CreateNode("", domain.RoleSystem, "System prompt", false)
+		user, _ := mgr.CreateNode(root.ID, domain.RoleUser, "Analyze multiple files", false)
 
-	// Single active turn with 4 sequential tool calls
-	tcs := []domain.ToolCall{
-		{
-			ID:   "call_1",
-			Type: "function",
-			Function: struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}{
-				Name:      "read_file",
-				Arguments: json.RawMessage(`{"path":"file1.go"}`),
+		// Single active turn with 4 sequential tool calls
+		tcs := []domain.ToolCall{
+			{
+				ID:   "call_1",
+				Type: "function",
+				Function: struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				}{
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"file1.go"}`),
+				},
 			},
-		},
-		{
-			ID:   "call_2",
-			Type: "function",
-			Function: struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}{
-				Name:      "read_file",
-				Arguments: json.RawMessage(`{"path":"file2.go"}`),
+			{
+				ID:   "call_2",
+				Type: "function",
+				Function: struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				}{
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"file2.go"}`),
+				},
 			},
-		},
-		{
-			ID:   "call_3",
-			Type: "function",
-			Function: struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}{
-				Name:      "read_file",
-				Arguments: json.RawMessage(`{"path":"file3.go"}`),
+			{
+				ID:   "call_3",
+				Type: "function",
+				Function: struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				}{
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"file3.go"}`),
+				},
 			},
-		},
-		{
-			ID:   "call_4",
-			Type: "function",
-			Function: struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}{
-				Name:      "read_file",
-				Arguments: json.RawMessage(`{"path":"file4.go"}`),
+			{
+				ID:   "call_4",
+				Type: "function",
+				Function: struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				}{
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"file4.go"}`),
+				},
 			},
-		},
-	}
-
-	asst, _ := mgr.CreateAssistantNode(user.ID, "Reading files...", "Scratchpad", tcs, false)
-	_ = mgr.UpdateAssistantObservations(asst.ID, "call_1", strings.Repeat("file 1 content\n", 100))
-	_ = mgr.UpdateAssistantObservations(asst.ID, "call_2", strings.Repeat("file 2 content\n", 100))
-	_ = mgr.UpdateAssistantObservations(asst.ID, "call_3", strings.Repeat("file 3 content\n", 100))
-	_ = mgr.UpdateAssistantObservations(asst.ID, "call_4", strings.Repeat("file 4 content\n", 100))
-
-	// Active leaf is the in-progress assistant node itself (distance = 0)
-	messages, err := mgr.BuildLLMContext(asst.ID, false)
-	if err != nil {
-		t.Fatalf("failed to build context: %v", err)
-	}
-
-	obsMap := make(map[string]string)
-	for _, msg := range messages {
-		if msg.Role == domain.RoleTool {
-			obsMap[msg.ToolCallID] = msg.Content
 		}
+
+		asst, _ := mgr.CreateAssistantNode(user.ID, "Reading files...", "Scratchpad", tcs, false)
+		_ = mgr.UpdateAssistantObservations(asst.ID, "call_1", strings.Repeat("file 1 content\n", 100))
+		_ = mgr.UpdateAssistantObservations(asst.ID, "call_2", strings.Repeat("file 2 content\n", 100))
+		_ = mgr.UpdateAssistantObservations(asst.ID, "call_3", strings.Repeat("file 3 content\n", 100))
+		_ = mgr.UpdateAssistantObservations(asst.ID, "call_4", strings.Repeat("file 4 content\n", 100))
+		return mgr, asst
 	}
 
-	// call_1 and call_2 (older than the last 2 calls) should be compacted!
-	if !strings.Contains(obsMap["call_1"], "Detailed results omitted") {
-		t.Errorf("expected call_1 to be compacted in rolling scratchpad, got: %s", obsMap["call_1"])
-	}
-	if !strings.Contains(obsMap["call_2"], "Detailed results omitted") {
-		t.Errorf("expected call_2 to be compacted in rolling scratchpad, got: %s", obsMap["call_2"])
+	collectObs := func(t *testing.T, mgr *Manager, leafID string) map[string]string {
+		t.Helper()
+		messages, err := mgr.BuildLLMContext(leafID, false)
+		if err != nil {
+			t.Fatalf("failed to build context: %v", err)
+		}
+		obsMap := make(map[string]string)
+		for _, msg := range messages {
+			if msg.Role == domain.RoleTool {
+				obsMap[msg.ToolCallID] = msg.Content
+			}
+		}
+		return obsMap
 	}
 
-	// call_3 and call_4 (most recent 2 calls) must retain full fidelity!
-	if !strings.Contains(obsMap["call_3"], "file 3 content") {
-		t.Errorf("expected call_3 to retain full fidelity, got: %s", obsMap["call_3"])
-	}
-	if !strings.Contains(obsMap["call_4"], "file 4 content") {
-		t.Errorf("expected call_4 to retain full fidelity, got: %s", obsMap["call_4"])
-	}
+	t.Run("under_normal_capacity_preserves_full_working_memory", func(t *testing.T) {
+		mgr, asst := buildFixture(131072)
+		obsMap := collectObs(t, mgr, asst.ID)
+
+		for i := 1; i <= 4; i++ {
+			id := fmt.Sprintf("call_%d", i)
+			want := fmt.Sprintf("file %d content", i)
+			if strings.Contains(obsMap[id], "Detailed results omitted") {
+				t.Errorf("expected %s to remain uncompacted under normal capacity, got: %s", id, obsMap[id])
+			}
+			if !strings.Contains(obsMap[id], want) {
+				t.Errorf("expected %s to retain full fidelity (%q), got: %s", id, want, obsMap[id])
+			}
+		}
+	})
+
+	t.Run("under_high_pressure_compacts_older_observations", func(t *testing.T) {
+		mgr, asst := buildFixture(2000)
+		obsMap := collectObs(t, mgr, asst.ID)
+
+		// call_1 and call_2 (older than the last 2 calls) should be compacted!
+		if !strings.Contains(obsMap["call_1"], "Detailed results omitted") {
+			t.Errorf("expected call_1 to be compacted in rolling scratchpad under pressure, got: %s", obsMap["call_1"])
+		}
+		if !strings.Contains(obsMap["call_2"], "Detailed results omitted") {
+			t.Errorf("expected call_2 to be compacted in rolling scratchpad under pressure, got: %s", obsMap["call_2"])
+		}
+
+		// call_3 and call_4 (most recent 2 calls) must retain full fidelity!
+		if !strings.Contains(obsMap["call_3"], "file 3 content") {
+			t.Errorf("expected call_3 to retain full fidelity, got: %s", obsMap["call_3"])
+		}
+		if !strings.Contains(obsMap["call_4"], "file 4 content") {
+			t.Errorf("expected call_4 to retain full fidelity, got: %s", obsMap["call_4"])
+		}
+	})
 }
 
 func TestBuildLLMContext_PreservesPaginationBannerOnCompaction(t *testing.T) {

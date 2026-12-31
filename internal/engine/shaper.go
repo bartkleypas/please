@@ -355,6 +355,65 @@ func NewContextShaper(shaperType string, opts ShapeOptions) ContextShaper {
 	}
 }
 
+// intraTurnCompactionFillThreshold gates rolling observation compaction inside an active
+// turn (distance == 0) behind genuine context pressure so multi-hop turns stay append-only
+// and preserve near-100% intra-turn KV-cache prefix reuse under normal capacity.
+const intraTurnCompactionFillThreshold = 0.60
+
+// estimatePathFillRatio computes the estimated context fill ratio and token count for path,
+// applying turn-boundary compaction discounts (distance >= 1) immediately and gating
+// intra-turn rolling compaction discounts (distance == 0) behind intraTurnCompactionFillThreshold.
+func estimatePathFillRatio(path []*graph.Node, budget int) (fillRatio float64, estimatedTokens int, compactIntraTurn bool) {
+	limit := budget
+	if limit <= 0 {
+		limit = 32768
+	}
+
+	var rawChars int
+	for i, node := range path {
+		distance := len(path) - 1 - i
+		rawChars += len(node.Content) + len(node.Thought)
+		for _, obs := range node.Observations {
+			obsLen := len(obs.Result)
+			if distance >= 1 && obsLen > 1000 {
+				obsLen = 150 // estimated compacted banner size
+			}
+			rawChars += obsLen
+		}
+	}
+
+	rawTokens := int(float64(rawChars) / 3.8)
+	if rawTokens < 1 {
+		rawTokens = 1
+	}
+	rawFill := float64(rawTokens) / float64(limit)
+	if rawFill < intraTurnCompactionFillThreshold {
+		return rawFill, rawTokens, false
+	}
+
+	var compactedChars int
+	for i, node := range path {
+		distance := len(path) - 1 - i
+		compactedChars += len(node.Content) + len(node.Thought)
+		totalObs := len(node.Observations)
+		for j, obs := range node.Observations {
+			obsLen := len(obs.Result)
+			if distance >= 1 && obsLen > 1000 {
+				obsLen = 150
+			} else if distance == 0 && totalObs > 2 && j < totalObs-2 && obsLen > 1000 {
+				obsLen = 150
+			}
+			compactedChars += obsLen
+		}
+	}
+
+	compactedTokens := int(float64(compactedChars) / 3.8)
+	if compactedTokens < 1 {
+		compactedTokens = 1
+	}
+	return float64(compactedTokens) / float64(limit), compactedTokens, true
+}
+
 // projectPathToMessages is the pure, deterministic projection pipeline transforming a DAG path
 // into a sequence of domain.Message models adhering to Monotonic Prefix Invariance.
 func projectPathToMessages(
@@ -367,32 +426,7 @@ func projectPathToMessages(
 		return nil, nil
 	}
 
-	// Calculate total path cost to determine fill ratio, accounting for ephemeral observation compaction
-	var totalChars int
-	for i, node := range path {
-		distance := len(path) - 1 - i
-		totalChars += len(node.Content) + len(node.Thought)
-		totalObs := len(node.Observations)
-		for j, obs := range node.Observations {
-			obsLen := len(obs.Result)
-			if distance >= 1 && obsLen > 1000 {
-				obsLen = 150 // estimated compacted banner size
-			} else if distance == 0 && totalObs > 2 && j < totalObs-2 && obsLen > 1000 {
-				obsLen = 150
-			}
-			totalChars += obsLen
-		}
-	}
-
-	limit := budget
-	if limit <= 0 {
-		limit = 32768
-	}
-	estimatedTokens := int(float64(totalChars) / 3.8)
-	if estimatedTokens < 1 {
-		estimatedTokens = 1
-	}
-	fillRatio := float64(estimatedTokens) / float64(limit)
+	fillRatio, _, compactIntraTurn := estimatePathFillRatio(path, budget)
 
 	// Identify the active user turn index (either the leaf RoleUser node, or the parent RoleUser
 	// node when the leaf is an in-flight/active RoleAssistant turn during tool execution).
@@ -436,9 +470,10 @@ func projectPathToMessages(
 				if distance >= 1 && byteSize > 1000 {
 					return FormatObservationReceipt(toolName, obs)
 				}
-				// Intra-turn rolling scratchpad compaction: on active turn (distance == 0),
-				// compact older observations beyond the last 2 tool calls if they exceed 1000 bytes.
-				if distance == 0 && totalCalls > 2 && callIdx < totalCalls-2 && byteSize > 1000 {
+				// Intra-turn rolling scratchpad compaction: only engage on the active turn (distance == 0)
+				// under genuine context pressure (rawFill >= 0.60), keeping multi-hop turns append-only
+				// for near-100% KV-cache prefix reuse under normal capacity.
+				if compactIntraTurn && distance == 0 && totalCalls > 2 && callIdx < totalCalls-2 && byteSize > 1000 {
 					return FormatObservationReceipt(toolName, obs)
 				}
 				if tier == FidelityFull {
@@ -655,7 +690,7 @@ func projectPathToMessages(
 				if obs.Receipt != nil {
 					byteSize = obs.Receipt.Bytes
 				}
-				if distance == 0 && totalObs > 2 && j < totalObs-2 && byteSize > 1000 {
+				if compactIntraTurn && distance == 0 && totalObs > 2 && j < totalObs-2 && byteSize > 1000 {
 					truncatedResult = FormatObservationReceipt(toolName, obs)
 				} else if fillRatio >= 0.60 && len(truncatedResult) > 8000 {
 					truncatedResult = truncatedResult[:8000] + "... [truncated]"

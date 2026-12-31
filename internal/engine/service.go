@@ -1081,38 +1081,14 @@ func (m *Manager) AttachImages(node *graph.Node, images []string) {
 }
 
 // EstimateContextFill returns the estimated context window fill ratio and token count for a lineage ending at leafID,
-// taking into account eager turn-boundary and intra-turn rolling observation compaction.
+// taking into account eager turn-boundary and pressure-gated intra-turn rolling observation compaction.
 func (m *Manager) EstimateContextFill(leafID string) (float64, int, error) {
 	path, err := m.GetPath(leafID)
 	if err != nil {
 		return 0, 0, err
 	}
 
-	var totalChars int
-	for i, node := range path {
-		distance := len(path) - 1 - i
-		totalChars += len(node.Content) + len(node.Thought)
-		totalObs := len(node.Observations)
-		for j, obs := range node.Observations {
-			obsLen := len(obs.Result)
-			if distance >= 1 && obsLen > 1000 {
-				obsLen = 150
-			} else if distance == 0 && totalObs > 2 && j < totalObs-2 && obsLen > 1000 {
-				obsLen = 150
-			}
-			totalChars += obsLen
-		}
-	}
-
-	limit := m.NumCtx
-	if limit <= 0 {
-		limit = 32768
-	}
-	estimatedTokens := int(float64(totalChars) / 3.8)
-	if estimatedTokens < 1 {
-		estimatedTokens = 1
-	}
-	fillRatio := float64(estimatedTokens) / float64(limit)
+	fillRatio, estimatedTokens, _ := estimatePathFillRatio(path, m.NumCtx)
 	return fillRatio, estimatedTokens, nil
 }
 
