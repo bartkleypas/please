@@ -412,5 +412,14 @@ All updates and modifications to this knowledge bundle are tracked chronological
     * Added [ADR-027](decisions/027-model-ergonomics-provenance-and-runway-wrapup.md) and [ADR-028](decisions/028-programmable-sexp-tool-policy-predicates.md) and registered both in [decisions/index.md](decisions/index.md).
     * Synchronized [GEMINI.md](GEMINI.md), [index.md](index.md), [README.md](README.md), and package indices (`lang`, `tools`, `engine`, `tui`, `cmd/please`) with `main` through `6869e0c`.
 
+## 2026-12-31
+
+* **Drafted Proposed [ADR-029](decisions/029-network-egress-isolation-and-governed-egress-channels.md)**:
+    * Captured the offline-by-default OS-enforced subprocess boundary, legible network cosmology in `CapabilityMap`/refusal hints, anti-laundering provenance tagging for external content, egress runway budgets, and optional governed `net_fetch` / `CONNECT`-passthrough proxy invariants (`no proxy without an OS wall`, `no TLS MITM`).
+    * Folded in converged review consensus: dedicated **`CategoryNet`** tool taxonomy for `net_fetch` and mandatory process-local **`127.0.0.1` loopback** inside Phase 2 OS containment profiles; kept macOS containment (`sandbox-exec` vs. `pf`) and memory-laundering mechanics (explicit `{source, url}` provenance vs. `external_ref` auto-downgrade) open for further review.
+    * Registered ADR-029 in [decisions/index.md](decisions/index.md) as `Proposed` (no Go changes yet).
+* **Added Companion Chronicle ([The Governance of the Aether Tides](story/chronicles/the_governance_of_the_aether_tides.md))**:
+    * Authored via local-model review session (George / `gemma4:26b-mlx`) translating ADR-029 into the `story/` codex and registered it in [story/chronicles/index.md](story/chronicles/index.md).
+
 
 
