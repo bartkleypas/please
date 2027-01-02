@@ -498,11 +498,18 @@ func renderCapabilities(args []string, stdout, stderr io.Writer) int {
 		if t.Interactive {
 			gate = " [interactive]"
 		}
-		req := ""
+		var argParts []string
 		if len(t.RequiredArgs) > 0 {
-			req = fmt.Sprintf(" (required: %s)", strings.Join(t.RequiredArgs, ", "))
+			argParts = append(argParts, fmt.Sprintf("required: %s", strings.Join(t.RequiredArgs, ", ")))
 		}
-		fmt.Fprintf(stdout, "  %-22s %-8s %s%s%s\n", t.Name, string(t.Category), t.Description, req, gate)
+		if len(t.OptionalArgs) > 0 {
+			argParts = append(argParts, fmt.Sprintf("optional: %s", strings.Join(t.OptionalArgs, ", ")))
+		}
+		argsNote := ""
+		if len(argParts) > 0 {
+			argsNote = fmt.Sprintf(" (%s)", strings.Join(argParts, "; "))
+		}
+		fmt.Fprintf(stdout, "  %-22s %-8s %s%s%s\n", t.Name, string(t.Category), t.Description, argsNote, gate)
 	}
 	if len(capMap.AllowedShellCommands) > 0 {
 		fmt.Fprintf(stdout, "\nAllowed Shell Commands (permissive execute_command):\n  %s\n", strings.Join(capMap.AllowedShellCommands, ", "))

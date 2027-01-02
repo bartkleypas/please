@@ -17,6 +17,7 @@ type CapabilityTool struct {
 	Description  string              `json:"description"`
 	Interactive  bool                `json:"interactive"`
 	RequiredArgs []string            `json:"required_args,omitempty"`
+	OptionalArgs []string            `json:"optional_args,omitempty"`
 }
 
 // CapabilityMap is the deterministic, policy-aware projection of what is callable in a session.
@@ -60,12 +61,14 @@ func BuildCapabilityMap(reg *ToolRegistry, policy string, allowedShell []string,
 		if catFilter != "" && strings.ToLower(string(t.Category)) != catFilter {
 			continue
 		}
+		reqArgs := extractRequiredArgs(t.Parameters)
 		capTools = append(capTools, CapabilityTool{
 			Name:         t.Name,
 			Category:     t.Category,
 			Description:  t.Description,
 			Interactive:  t.Interactive,
-			RequiredArgs: extractRequiredArgs(t.Parameters),
+			RequiredArgs: reqArgs,
+			OptionalArgs: extractOptionalArgs(t.Parameters, reqArgs),
 		})
 	}
 
@@ -156,6 +159,32 @@ func extractRequiredArgs(params interface{}) []string {
 				out = append(out, s)
 			}
 		}
+	}
+	if len(out) > 1 {
+		sort.Strings(out)
+	}
+	return out
+}
+
+func extractOptionalArgs(params interface{}, required []string) []string {
+	schema, ok := params.(map[string]interface{})
+	if !ok || schema == nil {
+		return nil
+	}
+	props, ok := schema["properties"].(map[string]interface{})
+	if !ok || len(props) == 0 {
+		return nil
+	}
+	reqSet := make(map[string]struct{}, len(required))
+	for _, r := range required {
+		reqSet[r] = struct{}{}
+	}
+	var out []string
+	for name := range props {
+		if _, isReq := reqSet[name]; isReq || name == "" {
+			continue
+		}
+		out = append(out, name)
 	}
 	if len(out) > 1 {
 		sort.Strings(out)

@@ -52,6 +52,21 @@ func TestExecEval_InlineStdinFileHashAndBudget(t *testing.T) {
 		}
 	})
 
+	t.Run("file_preload_with_trailing_expr", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "policy.sexp")
+		if err := os.WriteFile(path, []byte(`(define (allow? tool cat p cmd) (if (string-prefix? p "internal/") 'deny 'allow))`), 0644); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := execEval([]string{"-f", path, `(allow? "write_file" "mutate" "internal/eval.go" "")`}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("execEval -f + expr returned %d, stderr=%s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "deny" {
+			t.Errorf("got %q, want %q", got, "deny")
+		}
+	})
+
 	t.Run("step_budget_enforced_with_json_error", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := execEval([]string{"--json", "--max-steps", "50", `(define (loop n) (loop (+ n 1))) (loop 0)`}, strings.NewReader(""), &stdout, &stderr)

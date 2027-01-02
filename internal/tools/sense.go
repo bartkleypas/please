@@ -20,6 +20,7 @@ func SensoryTools(workspaceDir, primaryWorkspaceDir string) []Tool {
 		ListDirectoryTool(workspaceDir, primaryWorkspaceDir),
 		ListFilesRecursiveTool(workspaceDir, primaryWorkspaceDir),
 		GrepSearchTool(workspaceDir, primaryWorkspaceDir),
+		EvalSexpTool(workspaceDir, primaryWorkspaceDir),
 	}
 }
 

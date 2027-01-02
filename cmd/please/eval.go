@@ -43,31 +43,42 @@ func execEval(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var src string
-	switch {
-	case *filePath != "":
+	var fileSrc, inlineSrc string
+	if *filePath != "" {
 		raw, err := os.ReadFile(*filePath)
 		if err != nil {
 			return writeEvalErr(stderr, *jsonOutput, fmt.Errorf("failed to read %q: %w", *filePath, err))
 		}
-		src = string(raw)
-	case fs.NArg() > 0:
-		src = strings.Join(fs.Args(), " ")
-	default:
+		fileSrc = string(raw)
+	}
+	if fs.NArg() > 0 {
+		inlineSrc = strings.Join(fs.Args(), " ")
+	} else if *filePath == "" {
 		raw, err := io.ReadAll(stdin)
 		if err != nil {
 			return writeEvalErr(stderr, *jsonOutput, fmt.Errorf("failed to read stdin: %w", err))
 		}
-		src = string(raw)
+		inlineSrc = string(raw)
 	}
 
-	if strings.TrimSpace(src) == "" {
+	if strings.TrimSpace(fileSrc) == "" && strings.TrimSpace(inlineSrc) == "" {
 		return writeEvalErr(stderr, *jsonOutput, fmt.Errorf("no S-expression input provided (pass an expression, -f <file>, or pipe via stdin)"))
 	}
 
-	exprs, err := lang.Parse(src)
-	if err != nil {
-		return writeEvalErr(stderr, *jsonOutput, err)
+	var exprs []lang.Value
+	if strings.TrimSpace(fileSrc) != "" {
+		parsed, err := lang.Parse(fileSrc)
+		if err != nil {
+			return writeEvalErr(stderr, *jsonOutput, err)
+		}
+		exprs = append(exprs, parsed...)
+	}
+	if strings.TrimSpace(inlineSrc) != "" {
+		parsed, err := lang.Parse(inlineSrc)
+		if err != nil {
+			return writeEvalErr(stderr, *jsonOutput, err)
+		}
+		exprs = append(exprs, parsed...)
 	}
 
 	var astRoot lang.Value
