@@ -350,7 +350,7 @@ func EditFileTool(workspaceDir ...string) Tool {
 				newContent, editErr = applyInsertAfter(lines, search, replace, path)
 
 			default:
-				return "", fmt.Errorf("unknown mode: %s", mode)
+				return "", fmt.Errorf("unknown mode %q (valid modes: replace_string, replace_regex, replace_line, insert_after; to append to the end of a file, use the append_file tool)", mode)
 			}
 
 			if editErr != nil {

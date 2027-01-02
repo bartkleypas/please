@@ -176,6 +176,8 @@ func evalWithState(expr Value, env *Env, state *evalState) (Value, error) {
 				return evalAnd(v.Items[1:], env, state)
 			case "or":
 				return evalOr(v.Items[1:], env, state)
+			case "cond":
+				return evalCond(v.Items[1:], env, state)
 			}
 		}
 
@@ -472,6 +474,43 @@ func extractParamNames(items []Value, formName string) ([]string, error) {
 		params[i] = name
 	}
 	return params, nil
+}
+
+func evalCond(args []Value, env *Env, state *evalState) (Value, error) {
+	for i, arg := range args {
+		clause, ok := arg.(List)
+		if !ok || len(clause.Items) < 2 {
+			return nil, evalErrorf("cond clause must be a list of (test expr...), got %s", Format(arg))
+		}
+
+		matched := false
+		if sym, ok := clause.Items[0].(Symbol); ok && string(sym) == "else" {
+			if i != len(args)-1 {
+				return nil, evalErrorf("cond else clause must be the final clause")
+			}
+			matched = true
+		} else {
+			pred, err := evalWithState(clause.Items[0], env, state)
+			if err != nil {
+				return nil, err
+			}
+			matched = isTruthy(pred)
+		}
+
+		if matched {
+			var result Value = Nil{}
+			for _, bodyExpr := range clause.Items[1:] {
+				var err error
+				result, err = evalWithState(bodyExpr, env, state)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return result, nil
+		}
+	}
+
+	return Nil{}, nil
 }
 
 func closureLabel(c *Closure) string {

@@ -55,7 +55,7 @@ var defaultBuiltins = []builtinEntry{
 
 // SpecialForms returns the names of the core evaluator special forms.
 func SpecialForms() []string {
-	return []string{"quote", "if", "define", "lambda", "let", "and", "or"}
+	return []string{"quote", "if", "define", "lambda", "let", "and", "or", "cond"}
 }
 
 // BuiltinNames returns the sorted names of all primitives registered in DefaultEnv.

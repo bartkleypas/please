@@ -136,6 +136,52 @@ func TestEvalLambdaAndNestedClosures(t *testing.T) {
 	}
 }
 
+func TestEvalCond(t *testing.T) {
+	env := DefaultEnv()
+
+	tests := []struct {
+		name string
+		src  string
+		want Value
+	}{
+		{name: "basic multi-clause", src: `(cond (true 1) (false 2))`, want: Int(1)},
+		{name: "multi-clause with truthy check", src: `(cond (false 1) (true 2))`, want: Int(2)},
+		{name: "short circuiting skips later predicates", src: `(cond (true 99) ((/ 1 0) 0))`, want: Int(99)},
+		{name: "short circuiting skips unmatched body", src: `(cond (false (/ 1 0)) (true 42))`, want: Int(42)},
+		{name: "using else clause", src: `(cond (false 1) (else 2))`, want: Int(2)},
+		{name: "no match returns nil", src: `(cond (false 1) (nil 2))`, want: Nil{}},
+		{name: "empty cond returns nil", src: `(cond)`, want: Nil{}},
+		{name: "predicate match via symbol", src: `(cond ((eq? 1 1) 'yes) (else 'no))`, want: Symbol("yes")},
+		{name: "multi-expression clause body returns last", src: `(cond (true 1 (+ 2 3)))`, want: Int(5)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evalMust(t, env, tc.src)
+			if !Equal(got, tc.want) {
+				t.Errorf("%s: got %s, want %s", tc.name, Format(got), Format(tc.want))
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name string
+		src  string
+	}{
+		{name: "non-list clause", src: `(cond true 1)`},
+		{name: "single-element clause", src: `(cond (true))`},
+		{name: "else not last", src: `(cond (else 1) (true 2))`},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := EvalString(tc.src, env); err == nil {
+				t.Errorf("%s: expected error for %q, got nil", tc.name, tc.src)
+			}
+		})
+	}
+}
+
 func TestEvalLexicalScopingProof(t *testing.T) {
 	env := DefaultEnv()
 
